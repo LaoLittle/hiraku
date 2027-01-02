@@ -792,6 +792,8 @@ fn cancel_active_pointers_on_pause_or_capture(
     gizmo: Option<Res<ViewportGizmoState>>,
     snapshot: Option<Res<hiraku_engine::StageInspectSnapshot>>,
     status: Option<Res<RuntimeControlStatus>>,
+    buttons: Option<Res<ButtonInput<MouseButton>>>,
+    windows: Query<&Window>,
     mut pointers: ResMut<ViewportPointerTracker>,
     mut out: MessageWriter<HirakuPointerInput>,
 ) {
@@ -804,8 +806,40 @@ fn cancel_active_pointers_on_pause_or_capture(
     );
     let entered_pause = !pointers.was_paused && playback.paused;
     let entered_gizmo_capture = !pointers.was_gizmo_capturing && gizmo_capturing;
-    if in_hub || entered_pause || entered_gizmo_capture || playback.paused || gizmo_capturing {
+    let window_unfocused = !windows.is_empty() && windows.iter().all(|w| !w.focused);
+    if in_hub
+        || entered_pause
+        || entered_gizmo_capture
+        || playback.paused
+        || gizmo_capturing
+        || window_unfocused
+    {
         pointers.cancel_all_active(&mut out);
+    } else if buttons
+        .as_deref()
+        .is_some_and(|b| !b.pressed(MouseButton::Left))
+    {
+        // Primary mouse button was released outside the GameViewportImage (e.g. over
+        // Inspector/Hierarchy), so `on_canvas_release` never fired; cancel cleanly so
+        // drag-scroll / button press state never gets stuck.
+        let stranded: Vec<(HirakuPointerId, Vec2)> = pointers
+            .pressed
+            .iter()
+            .filter(|(id, _)| matches!(id, HirakuPointerId::Pointer(_)))
+            .map(|(id, uv)| (*id, *uv))
+            .collect();
+        for (pointer, uv) in stranded {
+            pointers.pressed.remove(&pointer);
+            out.write(HirakuPointerInput {
+                pointer,
+                uv: if playback.hovered {
+                    uv
+                } else {
+                    Vec2::splat(-1.0)
+                },
+                phase: HirakuPointerPhase::Cancel,
+            });
+        }
     }
     pointers.was_paused = playback.paused;
     pointers.was_gizmo_capturing = gizmo_capturing;
@@ -2012,6 +2046,60 @@ mod tests {
         let snap = app.world().resource::<hiraku_engine::StageInspectSnapshot>();
         let status = app.world().resource::<RuntimeControlStatus>();
         assert!(!is_paused_interactive_ui_screen(Some(snap), Some(status)));
+    }
+
+    #[test]
+    fn releasing_left_mouse_outside_viewport_cancels_stranded_pointer() {
+        let mut app = App::new();
+        app.insert_resource(AppViewMode::Workbench)
+            .insert_resource(ViewportPlaybackState {
+                paused: false,
+                focused: true,
+                hovered: false,
+            })
+            .init_resource::<ViewportPointerTracker>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .add_message::<HirakuPointerInput>()
+            .add_systems(Update, cancel_active_pointers_on_pause_or_capture);
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.world_mut()
+            .resource_mut::<ViewportPointerTracker>()
+            .pressed
+            .insert(HirakuPointerId::Pointer(0), Vec2::new(0.4, 0.5));
+        app.update();
+        assert!(
+            app.world_mut()
+                .resource_mut::<Messages<HirakuPointerInput>>()
+                .drain()
+                .next()
+                .is_none(),
+            "held LMB must remain active while pressed"
+        );
+
+        // Release LMB outside the viewport (`hovered == false`, `on_canvas_release` did not run).
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        app.update();
+
+        let events: Vec<HirakuPointerInput> = app
+            .world_mut()
+            .resource_mut::<Messages<HirakuPointerInput>>()
+            .drain()
+            .collect();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].pointer, HirakuPointerId::Pointer(0));
+        assert_eq!(events[0].phase, HirakuPointerPhase::Cancel);
+        assert_eq!(events[0].uv, Vec2::splat(-1.0));
+        assert!(
+            app.world()
+                .resource::<ViewportPointerTracker>()
+                .pressed
+                .is_empty()
+        );
     }
     #[test]
     fn seek_freeze_correlates_exact_request_and_acks_only_live_canvas_draws() {

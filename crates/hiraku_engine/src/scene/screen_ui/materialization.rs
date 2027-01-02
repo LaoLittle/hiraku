@@ -29,6 +29,7 @@ pub(crate) enum ParentContainerKind {
     Grid,
     ScrollVertical,
     ScrollHorizontal,
+    ScrollBoth,
     Button,
 }
 
@@ -256,6 +257,7 @@ pub(crate) fn build_node_style(
                 x: OverflowAxis::Scroll,
                 y: OverflowAxis::Clip,
             },
+            Axis::Both => Overflow::scroll(),
         };
     } else if layout.clip {
         node.overflow = Overflow::clip();
@@ -317,7 +319,9 @@ pub(crate) fn build_node_style(
                         }
                     }
                 }
-                ParentContainerKind::ScrollVertical | ParentContainerKind::ScrollHorizontal => {
+                ParentContainerKind::ScrollVertical
+                | ParentContainerKind::ScrollHorizontal
+                | ParentContainerKind::ScrollBoth => {
                     if let Some(align_self) = layout.align_self {
                         node.align_self = align_self.to_align_self();
                     }
@@ -1141,6 +1145,12 @@ pub(crate) fn spawn_screen_node_in_context(
                     },
                     ..default()
                 },
+                Axis::Both => Node {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    overflow: Overflow::scroll(),
+                    ..default()
+                },
             };
             let split = scrollable.layout.needs_placement_split();
             let mut viewport_node = build_node_style(
@@ -1170,6 +1180,7 @@ pub(crate) fn spawn_screen_node_in_context(
                     ScreenUiScrollable {
                         speed: scrollable.speed,
                         axis,
+                        drag_scroll: scrollable.drag_scroll,
                     },
                     crate::ui::InitialScrollAnchor {
                         anchor: scrollable.default_scroll_anchor,
@@ -1208,7 +1219,7 @@ pub(crate) fn spawn_screen_node_in_context(
             }
 
             // Inner Content container (P1-1 two-layer lowering):
-            // Cross axis = 100%, scroll axis = Auto, flex_shrink = 0.0.
+            // Cross axis = 100%, scroll axis = Auto, flex_shrink = 0.0 (both axes Auto for Axis::Both).
             let content_node = match axis {
                 Axis::Vertical => Node {
                     display: Display::Flex,
@@ -1250,6 +1261,26 @@ pub(crate) fn spawn_screen_node_in_context(
                         .to_justify_content(),
                     ..default()
                 },
+                Axis::Both => Node {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    width: Val::Auto,
+                    height: Val::Auto,
+                    flex_shrink: 0.0,
+                    padding: scrollable.layout.padding_ui_rect(),
+                    row_gap: px(scrollable.layout.gap),
+                    align_items: scrollable
+                        .layout
+                        .align
+                        .unwrap_or(Align::Start)
+                        .to_align_items(),
+                    justify_content: scrollable
+                        .layout
+                        .justify
+                        .unwrap_or(Justify::Start)
+                        .to_justify_content(),
+                    ..default()
+                },
             };
             let content = commands
                 .spawn((ScreenUiNode, Pickable::IGNORE, content_node))
@@ -1264,6 +1295,7 @@ pub(crate) fn spawn_screen_node_in_context(
                 kind: match axis {
                     Axis::Vertical => ParentContainerKind::ScrollVertical,
                     Axis::Horizontal => ParentContainerKind::ScrollHorizontal,
+                    Axis::Both => ParentContainerKind::ScrollBoth,
                 },
                 weight_scale: 1.0,
                 safe_area_consumed: ctx.safe_area_consumed || consumes_safe_area,

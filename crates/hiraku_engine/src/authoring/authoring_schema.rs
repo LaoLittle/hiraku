@@ -2459,6 +2459,7 @@ fn resolve_native_suggested_seed(
         ("range", 1) => Some(PropertyLiteral::float(1.0)),
         ("scrollSpeed", 0) => Some(PropertyLiteral::float(48.0)),
         ("initialScroll", 0) => Some(PropertyLiteral::unit_enum("start")),
+        ("dragScroll", 0) => Some(PropertyLiteral::bool(true)),
         ("skin", 0) => Some(PropertyLiteral::string("ui/track")),
         ("skin", 1) => Some(PropertyLiteral::string("ui/fill")),
         ("skin", 2) => Some(PropertyLiteral::string("ui/thumb")),
@@ -3874,7 +3875,7 @@ fn ui_modifier_applies_to_constructor(constructor: &str, method: &str) -> bool {
         ),
 
         // Scroll-only modifiers
-        "initialScroll" | "scrollSpeed" => constructor == "scroll",
+        "initialScroll" | "scrollSpeed" | "dragScroll" => constructor == "scroll",
 
         // Core universal `UiNode` modifiers (`position`, `size`, `width`, `height`, `visible`, `opacity`, `rotation`)
         _ => true,
@@ -4261,6 +4262,7 @@ fn native_fluent_table_meta(
         ("UiNode", "textAlign") => ("Text Align", "Typography", false, Singleton, 56),
         ("UiNode", "color") => ("Text Color", "Typography", true, Singleton, 58),
         ("UiNode", "initialScroll") => ("Initial Scroll", "Scroll", false, Singleton, 60),
+        ("UiNode", "dragScroll") => ("Drag Scroll", "Scroll", false, Singleton, 62),
         ("UiNode", "hoverBrightness") => ("Hover Brightness", "Interaction", false, Singleton, 70),
         ("UiNode", "checked") => ("Checked Content", "Content", false, Singleton, 80),
         ("UiNode", "hovered") => ("Hovered Content", "Content", false, Singleton, 82),

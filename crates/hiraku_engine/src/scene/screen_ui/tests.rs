@@ -141,7 +141,7 @@ fn initially_empty_screen_recomposes_when_host_model_changes() {
     let scroll_root = world.spawn_empty().id();
     let old_anchored = world
         .spawn((
-            ScreenUiScrollable { speed: 80.0, axis: crate::ui::Axis::Vertical },
+            ScreenUiScrollable { speed: 80.0, axis: crate::ui::Axis::Vertical, drag_scroll: false },
             crate::ui::InitialScrollAnchor { anchor: crate::ui::ScrollAnchor::End, axis: crate::ui::Axis::Vertical },
             ScrollPosition::default(),
         ))
@@ -149,7 +149,7 @@ fn initially_empty_screen_recomposes_when_host_model_changes() {
     world.entity_mut(scroll_root).add_child(old_anchored);
     let next_anchored = world
         .spawn((
-            ScreenUiScrollable { speed: 80.0, axis: crate::ui::Axis::Vertical },
+            ScreenUiScrollable { speed: 80.0, axis: crate::ui::Axis::Vertical, drag_scroll: false },
             crate::ui::InitialScrollAnchor { anchor: crate::ui::ScrollAnchor::End, axis: crate::ui::Axis::Vertical },
             ScrollPosition::default(),
         ))
@@ -168,7 +168,7 @@ fn initially_empty_screen_recomposes_when_host_model_changes() {
         .insert(ScrollPosition(Vec2::new(0.0, 240.0)));
     let next_scrolled = world
         .spawn((
-            ScreenUiScrollable { speed: 80.0, axis: crate::ui::Axis::Vertical },
+            ScreenUiScrollable { speed: 80.0, axis: crate::ui::Axis::Vertical, drag_scroll: false },
             crate::ui::InitialScrollAnchor { anchor: crate::ui::ScrollAnchor::End, axis: crate::ui::Axis::Vertical },
             ScrollPosition::default(),
         ))

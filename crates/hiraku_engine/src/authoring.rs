@@ -3186,7 +3186,34 @@ mod tests {
             assert_eq!(inv.role, CallableRole::ContentBuilder);
             assert!(inv.overloads[0].params.last().unwrap().is_trailing_callable);
             assert!(inv.doc.as_deref().is_some_and(|d| !d.is_empty()));
+            if container == "scroll" {
+                let drag = inv
+                    .fluent_modifier("dragScroll")
+                    .expect("scroll must expose dragScroll modifier");
+                assert_eq!(drag.group.as_deref(), Some("Scroll"));
+                assert!(inv.fluent_modifier("initialScroll").is_some());
+                assert!(inv.fluent_modifier("scrollSpeed").is_some());
+            } else {
+                assert!(
+                    inv.fluent_modifier("dragScroll").is_none(),
+                    "non-scroll container `{container}` must NOT expose dragScroll"
+                );
+            }
         }
+        let axis_enum = ui
+            .enum_schema(&"Axis".into())
+            .expect("Axis enum schema");
+        let axis_variants: Vec<&str> = axis_enum
+            .variants
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert!(
+            axis_variants.contains(&"vertical")
+                && axis_variants.contains(&"horizontal")
+                && axis_variants.contains(&"both"),
+            "Axis schema must include vertical, horizontal, and both; got {axis_variants:?}"
+        );
 
         let image = ui
             .invocation(&CallableKey::global(SchemaDomain::Ui, "image"))

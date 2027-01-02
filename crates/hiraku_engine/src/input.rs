@@ -173,13 +173,137 @@ pub enum HirakuTextInput {
 #[derive(Default, Resource)]
 pub struct HirakuTextFocus(pub Option<Entity>);
 
+/// Autonomous scroll-motion commands produced by drag-scroll gestures in `First`
+/// and consumed by `handle_screen_scroll` in `Update` (subject to modal admission).
+#[derive(Clone, Copy, Debug, PartialEq, Message)]
+pub(crate) enum ScrollMotionEvent {
+    /// Launch inertia/momentum on a scrollable entity with initial scroll-offset velocity (logical px/s).
+    Fling { entity: Entity, velocity: Vec2 },
+    /// Immediately cancel any active autonomous scroll motion (momentum or smooth wheel) on `entity`.
+    Cancel { entity: Entity },
+}
+
+const DRAG_SCROLL_THRESHOLD_PX: f32 = 8.0;
+/// Minimum release speed (logical px/s) to launch scroll momentum.
+pub(crate) const SCROLL_FLING_MIN_SPEED: f32 = 40.0;
+/// Upper bound on fling speed (logical px/s) to prevent sub-millisecond spikes.
+pub(crate) const SCROLL_FLING_MAX_SPEED: f32 = 4500.0;
+/// Stationary pause duration (seconds) after which drag velocity is considered stale and discarded.
+const SCROLL_FLING_STALE_SECS: f64 = 0.09;
+/// Exponential smoothing time constant (seconds) for drag velocity estimation.
+const SCROLL_VELOCITY_SMOOTH_TAU: f32 = 0.035;
+/// Minimum dt floor (240 Hz) when estimating instantaneous velocity.
+const SCROLL_VELOCITY_MIN_DT: f32 = 1.0 / 240.0;
+
+#[derive(Clone, Default)]
+struct DragVelocityTracker {
+    /// Exponentially smoothed pointer velocity in logical px/s.
+    velocity: Vec2,
+    has_velocity: bool,
+    /// Real-clock timestamp (seconds) of the last flushed movement sample.
+    last_flush_time: Option<f64>,
+    /// Unflushed movement delta accumulated within a single frame timestamp.
+    pending_time: Option<f64>,
+    pending_fallback_dt: f32,
+    pending_delta: Vec2,
+}
+
+impl DragVelocityTracker {
+    fn reset(&mut self, now: Option<f64>) {
+        self.velocity = Vec2::ZERO;
+        self.has_velocity = false;
+        self.last_flush_time = now;
+        self.pending_time = None;
+        self.pending_fallback_dt = 0.0;
+        self.pending_delta = Vec2::ZERO;
+    }
+
+    fn flush_pending(&mut self) {
+        let Some(sample_time) = self.pending_time.take() else {
+            return;
+        };
+        let delta = std::mem::take(&mut self.pending_delta);
+        let fallback_dt = self.pending_fallback_dt;
+        self.pending_fallback_dt = 0.0;
+        let raw_dt = match self.last_flush_time {
+            Some(prev) if sample_time > prev => (sample_time - prev) as f32,
+            _ => fallback_dt,
+        };
+        self.last_flush_time = Some(sample_time);
+        if delta.length_squared() <= 1e-6 || !delta.is_finite() {
+            return;
+        }
+        let dt = if f64::from(raw_dt) > SCROLL_FLING_STALE_SECS {
+            // Pointer paused stationary before resuming movement: discard pre-pause velocity
+            // and measure this first post-pause move against the frame dt.
+            self.velocity = Vec2::ZERO;
+            self.has_velocity = false;
+            fallback_dt
+        } else {
+            raw_dt
+        };
+        if dt <= 0.0 || !dt.is_finite() {
+            return;
+        }
+        let inst = (delta / dt.max(SCROLL_VELOCITY_MIN_DT)).clamp_length_max(SCROLL_FLING_MAX_SPEED);
+        if !self.has_velocity {
+            self.velocity = inst;
+            self.has_velocity = true;
+        } else {
+            let alpha = 1.0 - (-dt / SCROLL_VELOCITY_SMOOTH_TAU).exp();
+            self.velocity = self.velocity.lerp(inst, alpha);
+        }
+    }
+
+    fn record_move(&mut self, delta: Vec2, now: f64, fallback_dt: f32) {
+        if !delta.is_finite() || delta.length_squared() <= 1e-6 {
+            return;
+        }
+        match self.pending_time {
+            Some(t) if (now - t).abs() <= 1e-9 => {
+                self.pending_delta += delta;
+                if fallback_dt > self.pending_fallback_dt {
+                    self.pending_fallback_dt = fallback_dt;
+                }
+            }
+            Some(_) => {
+                self.flush_pending();
+                self.pending_time = Some(now);
+                self.pending_fallback_dt = fallback_dt;
+                self.pending_delta = delta;
+            }
+            None => {
+                self.pending_time = Some(now);
+                self.pending_fallback_dt = fallback_dt;
+                self.pending_delta = delta;
+            }
+        }
+    }
+
+    fn finish_release(&mut self, now: f64) -> Vec2 {
+        self.flush_pending();
+        if !self.has_velocity {
+            return Vec2::ZERO;
+        }
+        let idle_secs = self
+            .last_flush_time
+            .map_or(f64::INFINITY, |t| (now - t).max(0.0));
+        if idle_secs > SCROLL_FLING_STALE_SECS {
+            return Vec2::ZERO;
+        }
+        self.velocity
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct TouchScrollGesture {
     origin: Vec2,
     last: Vec2,
     target: Option<(Entity, bevy::picking::backend::HitData)>,
+    target_resolved: bool,
     dragging: bool,
-    stroke: multi_touch::Stroke,
+    stroke: Option<multi_touch::Stroke>,
+    velocity: DragVelocityTracker,
 }
 
 #[derive(Component)]
@@ -2333,6 +2457,560 @@ mod tests {
             "input after the deadline must dispatch immediately despite continued camera churn"
         );
     }
+
+    #[test]
+    fn touch_flick_emits_fling_momentum_and_stationary_pause_discards_stale_velocity() {
+        use bevy::picking::{backend::HitData, hover::HoverMap};
+        use std::time::Duration;
+
+        let mut app = App::new();
+        app.init_resource::<bevy::picking::pointer::PointerMap>()
+            .init_resource::<HoverMap>()
+            .init_resource::<Time<Real>>()
+            .insert_resource(HirakuCanvas::new(Handle::default(), UVec2::new(800, 600)))
+            .insert_resource(HirakuInputTarget(Handle::default()))
+            .add_message::<HirakuPointerInput>()
+            .add_message::<HirakuScrollInput>()
+            .add_message::<PointerInput>()
+            .add_message::<PointerScroll>()
+            .add_message::<ScrollMotionEvent>()
+            .add_systems(Update, bridge_virtual_pointers)
+            .add_systems(Last, cleanup_touch_pointers);
+
+        let scrollable = app
+            .world_mut()
+            .spawn((
+                Node {
+                    overflow: Overflow::scroll_y(),
+                    ..default()
+                },
+                ScrollPosition::default(),
+            ))
+            .id();
+        let finger = HirakuPointerId::Touch(10);
+        app.world_mut()
+            .resource_mut::<HoverMap>()
+            .0
+            .entry(finger.picking_id())
+            .or_default()
+            .insert(scrollable, HitData::new(scrollable, 0.0, None, None));
+
+        // 1. Fast upward flick -> positive ScrollPosition.y velocity on release.
+        app.world_mut().write_message(HirakuPointerInput {
+            pointer: finger,
+            uv: Vec2::new(0.5, 0.6),
+            phase: HirakuPointerPhase::Press,
+        });
+        app.update();
+        let press_events: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<ScrollMotionEvent>>()
+            .drain()
+            .collect();
+        assert_eq!(
+            press_events,
+            vec![ScrollMotionEvent::Cancel { entity: scrollable }],
+            "press on scrollable must emit press-to-catch Cancel"
+        );
+
+        for y in [0.55_f32, 0.50, 0.45] {
+            app.world_mut()
+                .resource_mut::<Time<Real>>()
+                .advance_by(Duration::from_millis(16));
+            app.world_mut().write_message(HirakuPointerInput {
+                pointer: finger,
+                uv: Vec2::new(0.5, y),
+                phase: HirakuPointerPhase::Move,
+            });
+            app.update();
+        }
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(16));
+        app.world_mut().write_message(HirakuPointerInput {
+            pointer: finger,
+            uv: Vec2::new(0.5, 0.45),
+            phase: HirakuPointerPhase::Release,
+        });
+        app.update();
+        let fling_events: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<ScrollMotionEvent>>()
+            .drain()
+            .collect();
+        assert_eq!(fling_events.len(), 1);
+        let ScrollMotionEvent::Fling { entity, velocity } = fling_events[0] else {
+            panic!("expected Fling event, got {:?}", fling_events[0]);
+        };
+        assert_eq!(entity, scrollable);
+        assert_eq!(velocity.x, 0.0, "vertical scrollable must mask out X velocity");
+        assert!(
+            velocity.y > 1000.0,
+            "fast upward flick must emit strong positive Y scroll velocity, got {}",
+            velocity.y
+        );
+
+        // 2. Drag followed by > 100ms stationary pause before release -> stale velocity discarded!
+        let finger2 = HirakuPointerId::Touch(11);
+        app.world_mut()
+            .resource_mut::<HoverMap>()
+            .0
+            .entry(finger2.picking_id())
+            .or_default()
+            .insert(scrollable, HitData::new(scrollable, 0.0, None, None));
+        app.world_mut().write_message(HirakuPointerInput {
+            pointer: finger2,
+            uv: Vec2::new(0.5, 0.6),
+            phase: HirakuPointerPhase::Press,
+        });
+        app.update();
+        app.world_mut()
+            .resource_mut::<Messages<ScrollMotionEvent>>()
+            .clear();
+
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(16));
+        app.world_mut().write_message(HirakuPointerInput {
+            pointer: finger2,
+            uv: Vec2::new(0.5, 0.5),
+            phase: HirakuPointerPhase::Move,
+        });
+        app.update();
+
+        // Pause stationary for 120ms before lifting.
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(120));
+        app.world_mut().write_message(HirakuPointerInput {
+            pointer: finger2,
+            uv: Vec2::new(0.5, 0.5),
+            phase: HirakuPointerPhase::Release,
+        });
+        app.update();
+        let stale_events: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<ScrollMotionEvent>>()
+            .drain()
+            .collect();
+        assert!(
+            stale_events.is_empty(),
+            "stationary pause before release must discard stale velocity, got {stale_events:?}"
+        );
+
+        // 3. Pressing, holding briefly (< 90ms), then flicking >= 8px in 1 frame must measure
+        //    against the drag frame dt (~16ms), not the pre-drag hold duration (~70ms).
+        let finger3 = HirakuPointerId::Touch(12);
+        app.world_mut()
+            .resource_mut::<HoverMap>()
+            .0
+            .entry(finger3.picking_id())
+            .or_default()
+            .insert(scrollable, HitData::new(scrollable, 0.0, None, None));
+        app.world_mut().write_message(HirakuPointerInput {
+            pointer: finger3,
+            uv: Vec2::new(0.5, 0.6),
+            phase: HirakuPointerPhase::Press,
+        });
+        app.update();
+        app.world_mut()
+            .resource_mut::<Messages<ScrollMotionEvent>>()
+            .clear();
+        // Hold still for 70ms (under the 90ms stale threshold).
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(70));
+        app.update();
+        // Single 16ms flick frame moving 30px up (1875 px/s at 16ms, vs ~349 px/s if divided by 86ms).
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(16));
+        app.world_mut().write_message(HirakuPointerInput {
+            pointer: finger3,
+            uv: Vec2::new(0.5, 0.55),
+            phase: HirakuPointerPhase::Move,
+        });
+        app.update();
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(16));
+        app.world_mut().write_message(HirakuPointerInput {
+            pointer: finger3,
+            uv: Vec2::new(0.5, 0.55),
+            phase: HirakuPointerPhase::Release,
+        });
+        app.update();
+        let brief_hold_flings: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<ScrollMotionEvent>>()
+            .drain()
+            .collect();
+        assert_eq!(brief_hold_flings.len(), 1);
+        let ScrollMotionEvent::Fling { velocity, .. } = brief_hold_flings[0] else {
+            panic!("expected Fling after brief hold + 1-frame flick");
+        };
+        assert!(
+            velocity.y > 1500.0,
+            "first drag frame after brief pre-drag hold must use frame_dt, got velocity.y = {}",
+            velocity.y
+        );
+    }
+
+    #[test]
+    fn mouse_drag_scroll_requires_opt_in_and_preserves_clicks_below_threshold() {
+        use bevy::picking::{backend::HitData, hover::HoverMap};
+        use std::time::Duration;
+
+        let mut app = App::new();
+        app.init_resource::<bevy::picking::pointer::PointerMap>()
+            .init_resource::<HoverMap>()
+            .init_resource::<Time<Real>>()
+            .insert_resource(HirakuCanvas::new(Handle::default(), UVec2::new(800, 600)))
+            .insert_resource(HirakuInputTarget(Handle::default()))
+            .add_message::<HirakuPointerInput>()
+            .add_message::<HirakuScrollInput>()
+            .add_message::<PointerInput>()
+            .add_message::<PointerScroll>()
+            .add_message::<ScrollMotionEvent>()
+            .add_systems(Update, bridge_virtual_pointers)
+            .add_systems(Last, cleanup_touch_pointers);
+
+        let default_scroll = app
+            .world_mut()
+            .spawn((
+                Node {
+                    overflow: Overflow::scroll_y(),
+                    ..default()
+                },
+                crate::ui::ScreenUiScrollable {
+                    speed: 48.0,
+                    axis: crate::ui::Axis::Vertical,
+                    drag_scroll: false,
+                },
+                ScrollPosition::default(),
+            ))
+            .id();
+        let default_child = app.world_mut().spawn(ChildOf(default_scroll)).id();
+
+        let drag_scroll = app
+            .world_mut()
+            .spawn((
+                Node {
+                    overflow: Overflow::scroll(),
+                    ..default()
+                },
+                crate::ui::ScreenUiScrollable {
+                    speed: 48.0,
+                    axis: crate::ui::Axis::Both,
+                    drag_scroll: true,
+                },
+                ScrollPosition::default(),
+            ))
+            .id();
+        let drag_button = app.world_mut().spawn(ChildOf(drag_scroll)).id();
+
+        let mouse = HirakuPointerId::Pointer(0);
+
+        // 1. Default `drag_scroll == false`: mouse drag does NOT scroll or cancel clicks!
+        app.world_mut()
+            .resource_mut::<HoverMap>()
+            .0
+            .entry(mouse.picking_id())
+            .or_default()
+            .insert(default_child, HitData::new(default_scroll, 0.0, None, None));
+        for (phase, uv) in [
+            (HirakuPointerPhase::Press, Vec2::new(0.5, 0.5)),
+            (HirakuPointerPhase::Move, Vec2::new(0.5, 0.35)),
+            (HirakuPointerPhase::Release, Vec2::new(0.5, 0.35)),
+        ] {
+            app.world_mut()
+                .resource_mut::<Time<Real>>()
+                .advance_by(Duration::from_millis(16));
+            app.world_mut().write_message(HirakuPointerInput {
+                pointer: mouse,
+                uv,
+                phase,
+            });
+            app.update();
+        }
+        assert!(
+            app.world().resource::<Messages<PointerScroll>>().is_empty(),
+            "default drag_scroll == false must NOT emit mouse drag PointerScroll"
+        );
+        let default_inputs: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<PointerInput>>()
+            .drain()
+            .collect();
+        assert!(
+            !default_inputs
+                .iter()
+                .any(|e| matches!(e.action, PointerAction::Cancel)),
+            "default drag_scroll == false must NOT cancel mouse clicks"
+        );
+        assert!(
+            default_inputs
+                .iter()
+                .any(|e| matches!(e.action, PointerAction::Release(PointerButton::Primary))),
+            "default drag_scroll == false must preserve mouse Release"
+        );
+        app.world_mut()
+            .resource_mut::<Messages<ScrollMotionEvent>>()
+            .clear();
+
+        // 2. `drag_scroll == true` with short click (< 8px): button click fires normally!
+        app.world_mut()
+            .resource_mut::<HoverMap>()
+            .0
+            .get_mut(&mouse.picking_id())
+            .unwrap()
+            .clear();
+        app.world_mut()
+            .resource_mut::<HoverMap>()
+            .0
+            .entry(mouse.picking_id())
+            .or_default()
+            .insert(drag_button, HitData::new(drag_scroll, 0.0, None, None));
+        for (phase, uv) in [
+            (HirakuPointerPhase::Press, Vec2::new(0.5, 0.5)),
+            (HirakuPointerPhase::Move, Vec2::new(0.5, 0.5 + 4.0 / 600.0)),
+            (HirakuPointerPhase::Release, Vec2::new(0.5, 0.5 + 4.0 / 600.0)),
+        ] {
+            app.world_mut()
+                .resource_mut::<Time<Real>>()
+                .advance_by(Duration::from_millis(16));
+            app.world_mut().write_message(HirakuPointerInput {
+                pointer: mouse,
+                uv,
+                phase,
+            });
+            app.update();
+        }
+        assert!(
+            app.world().resource::<Messages<PointerScroll>>().is_empty(),
+            "click below 8px threshold must not start drag scrolling"
+        );
+        let click_inputs: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<PointerInput>>()
+            .drain()
+            .collect();
+        assert!(
+            !click_inputs
+                .iter()
+                .any(|e| matches!(e.action, PointerAction::Cancel)),
+            "short click inside dragScroll(true) must NOT emit Cancel"
+        );
+        assert!(
+            click_inputs
+                .iter()
+                .any(|e| matches!(e.action, PointerAction::Release(PointerButton::Primary))),
+            "short click inside dragScroll(true) must deliver Release for onClick"
+        );
+        app.world_mut()
+            .resource_mut::<Messages<ScrollMotionEvent>>()
+            .clear();
+
+        // 3. `drag_scroll == true` with drag >= 8px: cancels click, scrolls 2D 1:1, flings on release, keeps mouse pointer alive!
+        app.world_mut().write_message(HirakuPointerInput {
+            pointer: mouse,
+            uv: Vec2::new(0.5, 0.5),
+            phase: HirakuPointerPhase::Press,
+        });
+        app.update();
+        app.world_mut()
+            .resource_mut::<Messages<ScrollMotionEvent>>()
+            .clear();
+        app.world_mut()
+            .resource_mut::<Messages<PointerInput>>()
+            .clear();
+
+        let mut scrolls = Vec::new();
+        let mut drag_inputs = Vec::new();
+        for uv in [Vec2::new(0.45, 0.45), Vec2::new(0.40, 0.40)] {
+            app.world_mut()
+                .resource_mut::<Time<Real>>()
+                .advance_by(Duration::from_millis(16));
+            app.world_mut().write_message(HirakuPointerInput {
+                pointer: mouse,
+                uv,
+                phase: HirakuPointerPhase::Move,
+            });
+            app.update();
+            scrolls.extend(
+                app.world_mut()
+                    .resource_mut::<Messages<PointerScroll>>()
+                    .drain(),
+            );
+            drag_inputs.extend(
+                app.world_mut()
+                    .resource_mut::<Messages<PointerInput>>()
+                    .drain(),
+            );
+        }
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(16));
+        app.world_mut().write_message(HirakuPointerInput {
+            pointer: mouse,
+            uv: Vec2::new(0.40, 0.40),
+            phase: HirakuPointerPhase::Release,
+        });
+        app.update();
+        drag_inputs.extend(
+            app.world_mut()
+                .resource_mut::<Messages<PointerInput>>()
+                .drain(),
+        );
+
+        assert_eq!(scrolls.len(), 2);
+        assert_eq!(scrolls[0].entity, drag_scroll);
+        assert!((scrolls[0].x + 40.0).abs() < 1e-3 && (scrolls[0].y + 30.0).abs() < 1e-3);
+        assert!((scrolls[1].x + 40.0).abs() < 1e-3 && (scrolls[1].y + 30.0).abs() < 1e-3);
+
+        assert_eq!(
+            drag_inputs
+                .iter()
+                .filter(|e| matches!(e.action, PointerAction::Cancel))
+                .count(),
+            1,
+            "drag >= 8px must emit exactly one Cancel before dragging"
+        );
+        assert!(
+            !drag_inputs
+                .iter()
+                .any(|e| matches!(e.action, PointerAction::Release(_))),
+            "drag >= 8px must NOT emit Release after Cancel"
+        );
+        assert!(
+            drag_inputs.iter().any(|e| matches!(
+                e.action,
+                PointerAction::Move { delta } if delta == Vec2::ZERO
+            ) && (e.location.position - Vec2::new(320.0, 240.0)).length() < 1e-3),
+            "mouse dragScroll release must resync PointerLocation via Move at release coordinates, got {drag_inputs:?}"
+        );
+
+        let flings: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<ScrollMotionEvent>>()
+            .drain()
+            .collect();
+        assert_eq!(flings.len(), 1);
+        assert!(
+            matches!(flings[0], ScrollMotionEvent::Fling { entity, velocity } if entity == drag_scroll && velocity.x > 1000.0 && velocity.y > 1000.0),
+            "mouse dragScroll release must emit 2D Fling momentum, got {flings:?}"
+        );
+
+        // Mouse virtual pointer entity must stay alive (not retired like touch).
+        app.update();
+        assert_eq!(
+            app.world_mut()
+                .query::<&PointerId>()
+                .iter(app.world())
+                .count(),
+            1,
+            "desktop mouse virtual pointer must remain alive after dragScroll release"
+        );
+    }
+
+    #[test]
+    fn slider_inside_drag_scroll_and_touch_scroll_is_not_hijacked() {
+        use bevy::picking::{backend::HitData, hover::HoverMap};
+        use std::time::Duration;
+
+        let mut app = App::new();
+        app.init_resource::<bevy::picking::pointer::PointerMap>()
+            .init_resource::<HoverMap>()
+            .init_resource::<Time<Real>>()
+            .insert_resource(HirakuCanvas::new(Handle::default(), UVec2::new(800, 600)))
+            .insert_resource(HirakuInputTarget(Handle::default()))
+            .add_message::<HirakuPointerInput>()
+            .add_message::<HirakuScrollInput>()
+            .add_message::<PointerInput>()
+            .add_message::<PointerScroll>()
+            .add_message::<ScrollMotionEvent>()
+            .add_systems(Update, bridge_virtual_pointers)
+            .add_systems(Last, cleanup_touch_pointers);
+
+        let scroll = app
+            .world_mut()
+            .spawn((
+                Node {
+                    overflow: Overflow::scroll(),
+                    ..default()
+                },
+                crate::ui::ScreenUiScrollable {
+                    speed: 48.0,
+                    axis: crate::ui::Axis::Both,
+                    drag_scroll: true,
+                },
+                ScrollPosition::default(),
+            ))
+            .id();
+        let slider = app.world_mut().spawn(ChildOf(scroll)).id();
+        let slider_control = crate::scene::widgets::InputControl::test_slider(slider, true);
+        app.world_mut().entity_mut(slider).insert(slider_control);
+        let thumb = app.world_mut().spawn(ChildOf(slider)).id();
+
+        for pointer in [HirakuPointerId::Pointer(0), HirakuPointerId::Touch(20)] {
+            app.world_mut()
+                .resource_mut::<HoverMap>()
+                .0
+                .entry(pointer.picking_id())
+                .or_default()
+                .insert(thumb, HitData::new(scroll, 0.0, None, None));
+
+            let mut pointer_events = Vec::new();
+            let mut scroll_events = Vec::new();
+            for (phase, uv) in [
+                (HirakuPointerPhase::Press, Vec2::new(0.4, 0.5)),
+                (HirakuPointerPhase::Move, Vec2::new(0.5, 0.5)),
+                (HirakuPointerPhase::Move, Vec2::new(0.6, 0.45)),
+                (HirakuPointerPhase::Release, Vec2::new(0.6, 0.45)),
+            ] {
+                app.world_mut()
+                    .resource_mut::<Time<Real>>()
+                    .advance_by(Duration::from_millis(16));
+                app.world_mut().write_message(HirakuPointerInput {
+                    pointer,
+                    uv,
+                    phase,
+                });
+                app.update();
+                pointer_events.extend(
+                    app.world_mut()
+                        .resource_mut::<Messages<PointerInput>>()
+                        .drain(),
+                );
+                scroll_events.extend(
+                    app.world_mut()
+                        .resource_mut::<Messages<PointerScroll>>()
+                        .drain(),
+                );
+            }
+            assert!(
+                scroll_events.is_empty(),
+                "dragging an enabled slider inside scroll must NOT emit PointerScroll for {pointer:?}"
+            );
+            assert!(
+                pointer_events
+                    .iter()
+                    .any(|e| matches!(e.action, PointerAction::Release(PointerButton::Primary))),
+                "dragging an enabled slider must deliver Release (not hijack-cancel) for {pointer:?}"
+            );
+            // Touch emits a post-Release Cancel to clear hover; verify NO Cancel occurred before Release.
+            let release_idx = pointer_events
+                .iter()
+                .position(|e| matches!(e.action, PointerAction::Release(PointerButton::Primary)))
+                .unwrap();
+            assert!(
+                !pointer_events[..release_idx]
+                    .iter()
+                    .any(|e| matches!(e.action, PointerAction::Cancel)),
+                "drag-scroll must NOT cancel an active slider drag before Release for {pointer:?}"
+            );
+        }
+    }
 }
 
 /// Maximum consecutive frames `bridge_virtual_pointers` may defer incoming host
@@ -2457,14 +3135,54 @@ fn inherits_default_ui_camera(
             .any(|ancestor| explicit_ui_targets.contains(ancestor))
 }
 
+fn find_hovered_scrollable(
+    hover: Option<&bevy::picking::hover::HoverMap>,
+    id: PointerId,
+    parents: &Query<&ChildOf>,
+    scroll_nodes: &Query<(&Node, Option<&crate::ui::ScreenUiScrollable>), With<ScrollPosition>>,
+    input_controls: &Query<&crate::scene::widgets::InputControl>,
+    require_drag_scroll: bool,
+    allow_over_slider: bool,
+) -> Option<(Entity, bevy::picking::backend::HitData)> {
+    let hits = hover.and_then(|hover| hover.0.get(&id))?;
+    let mut hits = hits.iter().collect::<Vec<_>>();
+    hits.sort_by(|a, b| a.1.depth.total_cmp(&b.1.depth));
+    for (entity, hit) in hits {
+        let mut entity = *entity;
+        loop {
+            if !allow_over_slider
+                && input_controls.get(entity).is_ok_and(|control| {
+                    control.spec.enabled
+                        && matches!(control.spec.kind, crate::ui::InputKind::Slider { .. })
+                })
+            {
+                return None;
+            }
+            if scroll_nodes.get(entity).is_ok_and(|(node, scrollable)| {
+                (node.overflow.x == OverflowAxis::Scroll
+                    || node.overflow.y == OverflowAxis::Scroll)
+                    && (!require_drag_scroll || scrollable.is_some_and(|s| s.drag_scroll))
+            }) {
+                return Some((entity, hit.clone()));
+            }
+            let Ok(parent) = parents.get(entity) else {
+                break;
+            };
+            entity = parent.parent();
+        }
+    }
+    None
+}
+
 pub(crate) fn bridge_virtual_pointers(
     mut redraw: crate::redraw::Redraw,
     mut commands: Commands,
-    (canvas, target, camera_views, mut pointer_state): (
+    (canvas, target, camera_views, mut pointer_state, real_time): (
         Option<Res<HirakuCanvas>>,
         Option<Res<HirakuInputTarget>>,
         Option<Res<crate::render::camera::CameraState>>,
         Option<ResMut<CanvasPointerState>>,
+        Option<Res<Time<Real>>>,
     ),
     mut input: MessageReader<HirakuPointerInput>,
     mut scrolls: MessageReader<HirakuScrollInput>,
@@ -2480,12 +3198,20 @@ pub(crate) fn bridge_virtual_pointers(
     ),
     hover: Option<Res<bevy::picking::hover::HoverMap>>,
     parents: Query<&ChildOf>,
-    scroll_nodes: Query<&Node, With<ScrollPosition>>,
+    (scroll_nodes, input_controls): (
+        Query<(&Node, Option<&crate::ui::ScreenUiScrollable>), With<ScrollPosition>>,
+        Query<&crate::scene::widgets::InputControl>,
+    ),
     mut gestures: Local<HashMap<HirakuPointerId, TouchScrollGesture>>,
-    mut drag_scrolls: MessageWriter<PointerScroll>,
+    (mut drag_scrolls, mut scroll_motion): (
+        MessageWriter<PointerScroll>,
+        Option<ResMut<Messages<ScrollMotionEvent>>>,
+    ),
     touch: (Option<Res<touch_hold::TouchHold>>, multi_touch::MultiTouch),
 ) {
     let (holds, mut multi_touch) = touch;
+    let now_secs = real_time.as_deref().map(|t| t.elapsed_secs_f64());
+    let frame_dt = real_time.as_deref().map_or(0.0, |t| t.delta_secs());
     let (Some(canvas), Some(target)) = (canvas, target) else {
         multi_touch.reset(|finger| {
             let pointer = HirakuPointerId::Touch(finger);
@@ -2647,7 +3373,9 @@ pub(crate) fn bridge_virtual_pointers(
             let cancel_gesture = gestures
                 .get(pointer_id)
                 .is_some_and(|gesture| {
-                    presentation_changed && (gesture.dragging || gesture.stroke.captured)
+                    presentation_changed
+                        && (gesture.dragging
+                            || gesture.stroke.as_ref().is_some_and(|s| s.captured))
                 });
             if cancel_gesture {
                 output.write(PointerInput::new(
@@ -2662,6 +3390,7 @@ pub(crate) fn bridge_virtual_pointers(
             } else if let Some(gesture) = gestures.get_mut(pointer_id) {
                 gesture.origin = reprojected;
                 gesture.last = reprojected;
+                gesture.velocity.reset(now_secs);
             }
         }
     }
@@ -2732,7 +3461,11 @@ pub(crate) fn bridge_virtual_pointers(
         redraw.request();
         let decision = multi_touch.sample(&sample, &mut commands);
         if sample.phase == HirakuPointerPhase::Press && multi_touch.active_ids().len() > 1 {
-            for gesture in gestures.values_mut() { gesture.stroke.cancel(); }
+            for gesture in gestures.values_mut() {
+                if let Some(stroke) = gesture.stroke.as_mut() {
+                    stroke.cancel();
+                }
+            }
         }
         if decision.capture_started {
             for &finger in multi_touch.active_ids() {
@@ -2765,6 +3498,7 @@ pub(crate) fn bridge_virtual_pointers(
             // Host signalled that a non-touch pointer left the canvas (e.g. `PointerOut`
             // with out-of-bounds UV). Cancel at its last known position without moving to (0, 0).
             cancel_touch_pick(sample.pointer, &pointers, &target, &mut output);
+            gestures.remove(&sample.pointer);
             continue;
         }
         let uv = sample.uv.clamp(Vec2::ZERO, Vec2::ONE);
@@ -2794,12 +3528,13 @@ pub(crate) fn bridge_virtual_pointers(
                 current.position = position;
             }
             if let Some(gesture) = gestures.get_mut(&sample.pointer) {
-                if gesture.dragging || gesture.stroke.captured {
+                if gesture.dragging || gesture.stroke.as_ref().is_some_and(|s| s.captured) {
                     output.write(PointerInput::new(id, location, PointerAction::Cancel));
                     gestures.remove(&sample.pointer);
                 } else {
                     gesture.origin = position;
                     gesture.last = position;
+                    gesture.velocity.reset(now_secs);
                 }
             }
             continue;
@@ -2818,116 +3553,217 @@ pub(crate) fn bridge_virtual_pointers(
             }
             continue;
         }
-        if matches!(sample.pointer, HirakuPointerId::Touch(_)) {
-            if sample.phase == HirakuPointerPhase::Press {
+        let is_touch = matches!(sample.pointer, HirakuPointerId::Touch(_));
+        if sample.phase == HirakuPointerPhase::Press {
+            // Press-to-catch: any new touch or mouse press over a scrollable immediately
+            // cancels active momentum / smooth scroll motion.
+            if let Some((scroll_entity, _)) = find_hovered_scrollable(
+                hover.as_deref(),
+                id,
+                &parents,
+                &scroll_nodes,
+                &input_controls,
+                false,
+                true,
+            ) && let Some(events) = scroll_motion.as_deref_mut()
+            {
+                events.write(ScrollMotionEvent::Cancel {
+                    entity: scroll_entity,
+                });
+            }
+            let has_hover_hits = hover
+                .as_deref()
+                .and_then(|h| h.0.get(&id))
+                .is_some_and(|hits| !hits.is_empty());
+            let initial_target = if has_hover_hits {
+                find_hovered_scrollable(
+                    hover.as_deref(),
+                    id,
+                    &parents,
+                    &scroll_nodes,
+                    &input_controls,
+                    !is_touch,
+                    false,
+                )
+            } else {
+                None
+            };
+            // Touch always tracks a gesture (for both scroll and multi-touch swipe strokes).
+            // Desktop mouse tracks a gesture only when hovering a `.dragScroll(true)` container
+            // (or when hover hasn't populated yet, resolved lazily on first move).
+            if is_touch || initial_target.is_some() || !has_hover_hits {
+                let mut velocity = DragVelocityTracker::default();
+                velocity.reset(now_secs);
                 gestures.insert(
                     sample.pointer,
                     TouchScrollGesture {
                         origin: position,
                         last: position,
-                        target: None,
+                        target: initial_target,
+                        target_resolved: has_hover_hits,
                         dragging: false,
-                        stroke: multi_touch.begin_stroke(),
+                        stroke: is_touch.then(|| multi_touch.begin_stroke()),
+                        velocity,
                     },
                 );
-            } else if let Some(gesture) = gestures.get_mut(&sample.pointer) {
-                if gesture.target.is_none() && !gesture.dragging && !gesture.stroke.captured {
-                    if let Some(hits) = hover.as_ref().and_then(|hover| hover.0.get(&id)) {
-                        let mut hits = hits.iter().collect::<Vec<_>>();
-                        hits.sort_by(|a, b| a.1.depth.total_cmp(&b.1.depth));
-                        for (entity, hit) in hits {
-                            let mut entity = *entity;
-                            loop {
-                                if scroll_nodes.get(entity).is_ok_and(|node| {
-                                    node.overflow.x == OverflowAxis::Scroll
-                                        || node.overflow.y == OverflowAxis::Scroll
-                                }) {
-                                    gesture.target = Some((entity, hit.clone()));
-                                    break;
-                                }
-                                let Ok(parent) = parents.get(entity) else {
-                                    break;
-                                };
-                                entity = parent.parent();
-                            }
-                            if gesture.target.is_some() {
-                                break;
-                            }
-                        }
-                    }
+            } else {
+                gestures.remove(&sample.pointer);
+            }
+        } else if let Some(gesture) = gestures.get_mut(&sample.pointer) {
+            let stroke_captured = gesture.stroke.as_ref().is_some_and(|s| s.captured);
+            if !gesture.target_resolved && !gesture.dragging && !stroke_captured {
+                if let Some(hits) = hover.as_deref().and_then(|h| h.0.get(&id))
+                    && !hits.is_empty()
+                {
+                    gesture.target = find_hovered_scrollable(
+                        hover.as_deref(),
+                        id,
+                        &parents,
+                        &scroll_nodes,
+                        &input_controls,
+                        !is_touch,
+                        false,
+                    );
+                    gesture.target_resolved = true;
                 }
-                if gesture.target.is_none() {
-                    let was_captured = gesture.stroke.captured;
-                    gesture.stroke.update(position - gesture.last, canvas.logical_size().y);
-                    if !was_captured && gesture.stroke.captured {
-                        output.write(PointerInput::new(id, location.clone(), PointerAction::Cancel));
+            }
+            if is_touch && gesture.target.is_none()
+                && let Some(stroke) = gesture.stroke.as_mut()
+            {
+                let was_captured = stroke.captured;
+                stroke.update(position - gesture.last, canvas.logical_size().y);
+                if !was_captured && stroke.captured {
+                    output.write(PointerInput::new(
+                        id,
+                        location.clone(),
+                        PointerAction::Cancel,
+                    ));
+                }
+                if stroke.captured {
+                    gesture.last = position;
+                    if matches!(
+                        sample.phase,
+                        HirakuPointerPhase::Release | HirakuPointerPhase::Cancel
+                    ) {
+                        if sample.phase == HirakuPointerPhase::Release {
+                            multi_touch.end_stroke(stroke, &mut commands);
+                        }
+                        gestures.remove(&sample.pointer);
+                        retire_touch_pointer(sample.pointer, &mut pointers, &mut commands);
                     }
-                    if gesture.stroke.captured {
+                    continue;
+                }
+            }
+            if sample.phase == HirakuPointerPhase::Move {
+                if let Some((entity, hit)) = &gesture.target {
+                    let offset = position - gesture.origin;
+                    let distance = scroll_nodes.get(*entity).map_or(0.0, |(node, _)| {
+                        Vec2::new(
+                            if node.overflow.x == OverflowAxis::Scroll {
+                                offset.x
+                            } else {
+                                0.0
+                            },
+                            if node.overflow.y == OverflowAxis::Scroll {
+                                offset.y
+                            } else {
+                                0.0
+                            },
+                        )
+                        .length()
+                    });
+                    if !gesture.dragging && distance >= DRAG_SCROLL_THRESHOLD_PX {
+                        gesture.dragging = true;
+                        // Reset velocity history on drag start so a brief pre-drag hold
+                        // does not stretch the first drag frame's dt.
+                        gesture.velocity.reset(None);
+                        // Cancel the pending press before it can become a click.
+                        output.write(PointerInput::new(
+                            id,
+                            location.clone(),
+                            PointerAction::Cancel,
+                        ));
+                    }
+                    if gesture.dragging {
+                        let delta = position - gesture.last;
+                        if let Some(now) = now_secs {
+                            gesture.velocity.record_move(delta, now, frame_dt);
+                        }
+                        drag_scrolls.write(PointerScroll {
+                            entity: *entity,
+                            pointer: Pointer::new(id, location.clone()),
+                            unit: bevy::input::mouse::MouseScrollUnit::Pixel,
+                            x: delta.x,
+                            y: delta.y,
+                            hit: hit.clone(),
+                            phase: bevy::input::touch::TouchPhase::Moved,
+                        });
                         gesture.last = position;
-                        if matches!(sample.phase, HirakuPointerPhase::Release | HirakuPointerPhase::Cancel) {
-                            if sample.phase == HirakuPointerPhase::Release {
-                                multi_touch.end_stroke(&gesture.stroke, &mut commands);
-                            }
-                            gestures.remove(&sample.pointer);
-                            retire_touch_pointer(sample.pointer, &mut pointers, &mut commands);
+                        if !is_touch
+                            && let Some(ps) = pointers.get_mut(&sample.pointer)
+                        {
+                            ps.uv = uv;
+                            ps.position = position;
                         }
                         continue;
                     }
                 }
-                if sample.phase == HirakuPointerPhase::Move {
-                    if let Some((entity, hit)) = &gesture.target {
-                        let offset = position - gesture.origin;
-                        let distance = scroll_nodes.get(*entity).map_or(0.0, |node| {
-                            Vec2::new(
+                gesture.last = position;
+            }
+            if matches!(
+                sample.phase,
+                HirakuPointerPhase::Release | HirakuPointerPhase::Cancel
+            ) {
+                let mut gesture = gestures.remove(&sample.pointer).expect("gesture exists");
+                if gesture.dragging {
+                    if sample.phase == HirakuPointerPhase::Release
+                        && let (Some((entity, _)), Some(now), Some(events)) = (
+                            gesture.target.as_ref(),
+                            now_secs,
+                            scroll_motion.as_deref_mut(),
+                        )
+                    {
+                        let pointer_vel = gesture.velocity.finish_release(now);
+                        if let Ok((node, _)) = scroll_nodes.get(*entity) {
+                            // Dragging pointer up (negative delta.y) increases ScrollPosition.y.
+                            let scroll_vel = Vec2::new(
                                 if node.overflow.x == OverflowAxis::Scroll {
-                                    offset.x
+                                    -pointer_vel.x
                                 } else {
                                     0.0
                                 },
                                 if node.overflow.y == OverflowAxis::Scroll {
-                                    offset.y
+                                    -pointer_vel.y
                                 } else {
                                     0.0
                                 },
-                            )
-                            .length()
-                        });
-                        if !gesture.dragging && distance >= 8.0 {
-                            gesture.dragging = true;
-                            // Cancel the pending press before it can become a click.
-                            output.write(PointerInput::new(
-                                id,
-                                location.clone(),
-                                PointerAction::Cancel,
-                            ));
-                        }
-                        if gesture.dragging {
-                            let delta = position - gesture.last;
-                            drag_scrolls.write(PointerScroll {
-                                entity: *entity,
-                                pointer: Pointer::new(id, location.clone()),
-                                unit: bevy::input::mouse::MouseScrollUnit::Pixel,
-                                x: delta.x,
-                                y: delta.y,
-                                hit: hit.clone(),
-                                phase: bevy::input::touch::TouchPhase::Moved,
-                            });
-                            gesture.last = position;
-                            continue;
+                            );
+                            if scroll_vel.is_finite()
+                                && scroll_vel.length() >= SCROLL_FLING_MIN_SPEED
+                            {
+                                events.write(ScrollMotionEvent::Fling {
+                                    entity: *entity,
+                                    velocity: scroll_vel,
+                                });
+                            }
                         }
                     }
-                    gesture.last = position;
-                }
-                if matches!(
-                    sample.phase,
-                    HirakuPointerPhase::Release | HirakuPointerPhase::Cancel
-                ) {
-                    let dragging = gesture.dragging;
-                    gestures.remove(&sample.pointer);
-                    if dragging {
+                    if is_touch {
                         retire_touch_pointer(sample.pointer, &mut pointers, &mut commands);
-                        continue;
+                    } else {
+                        if let Some(ps) = pointers.get_mut(&sample.pointer) {
+                            ps.uv = uv;
+                            ps.position = position;
+                        }
+                        // Resync Bevy picking's PointerLocation & HoverMap to the release
+                        // coordinates so an immediate click without moving hits the new target.
+                        output.write(PointerInput::new(
+                            id,
+                            location.clone(),
+                            PointerAction::Move { delta: Vec2::ZERO },
+                        ));
                     }
+                    continue;
                 }
             }
         }

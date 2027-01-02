@@ -869,6 +869,7 @@ fn classify_schema_modifier_category(
             | "range"
             | "scrollSpeed"
             | "initialScroll"
+            | "dragScroll"
     ) {
         return UiModifierCategory::Layout;
     }
@@ -6853,5 +6854,43 @@ global fn second() -> UiNode {
         );
         let diags = hiraku_engine::authoring::check_ui_source("ui/fill_height.hks", &resized);
         assert!(diags.is_empty(), "{diags:?}\n{resized}");
+    }
+
+    #[test]
+    fn scroll_both_axis_and_drag_scroll_modifier_parse_and_solve_in_ui_editor() {
+        let src = r#"global fn view() -> UiNode {
+    box {
+        scroll(.both) {
+            box {}.size(600, 400)
+        }.size(240, 180).dragScroll()
+    }.size(800, 600)
+}
+"#;
+        let m = parse_ui_document(src, (800, 600));
+        let scroll = m
+            .nodes
+            .iter()
+            .find(|n| n.kind == UiWidgetKind::Scroll)
+            .expect("scroll node");
+        assert_eq!(scroll.layout.scroll_axis, UiScrollAxis::Both);
+        assert!(
+            (scroll.resolved_rect[2] - 240.0).abs() < 1.0
+                && (scroll.resolved_rect[3] - 180.0).abs() < 1.0,
+            "expected scroll viewport 240x180, got {:?}",
+            scroll.resolved_rect
+        );
+        let drag_mod = scroll
+            .modifiers
+            .iter()
+            .find(|m| m.method == "dragScroll")
+            .expect("dragScroll modifier");
+        assert_eq!(drag_mod.category, UiModifierCategory::Layout);
+        let child = m.node(scroll.children[0]).expect("scroll child");
+        assert!(
+            (child.resolved_rect[2] - 600.0).abs() < 1.0
+                && (child.resolved_rect[3] - 400.0).abs() < 1.0,
+            "scroll(.both) child must preserve full 600x400 size without clipping to viewport, got {:?}",
+            child.resolved_rect
+        );
     }
 }

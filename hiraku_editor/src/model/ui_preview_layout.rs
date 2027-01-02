@@ -212,6 +212,7 @@ pub enum UiScrollAxis {
     #[default]
     Vertical,
     Horizontal,
+    Both,
 }
 
 impl UiScrollAxis {
@@ -224,6 +225,7 @@ impl UiScrollAxis {
         match stripped {
             "vertical" => Some(Self::Vertical),
             "horizontal" => Some(Self::Horizontal),
+            "both" => Some(Self::Both),
             _ => None,
         }
     }
@@ -719,7 +721,7 @@ fn build_taffy_node(
         UiWidgetKind::Scroll => {
             n.display = Display::Flex;
             n.flex_direction = match l.scroll_axis {
-                UiScrollAxis::Vertical => FlexDirection::Column,
+                UiScrollAxis::Vertical | UiScrollAxis::Both => FlexDirection::Column,
                 UiScrollAxis::Horizontal => FlexDirection::Row,
             };
             n.overflow = match l.scroll_axis {
@@ -731,6 +733,7 @@ fn build_taffy_node(
                     x: OverflowAxis::Scroll,
                     y: OverflowAxis::Clip,
                 },
+                UiScrollAxis::Both => Overflow::scroll(),
             };
         }
         UiWidgetKind::Button => {
@@ -906,6 +909,14 @@ fn build_scroll_content_node(widget: &UiWidgetNode, safe_area_insets: [f32; 4]) 
                 c.column_gap = Val::Px(l.gap);
             }
         }
+        UiScrollAxis::Both => {
+            c.flex_direction = FlexDirection::Column;
+            c.width = Val::Auto;
+            c.height = Val::Auto;
+            if l.gap > 0.0 {
+                c.row_gap = Val::Px(l.gap);
+            }
+        }
     }
     c
 }
@@ -1050,7 +1061,7 @@ pub fn solve_ui_preview_layout_with_env(
                 surface.upsert_node(layout_ctx, content_ent, &content_node, None);
                 surface.update_children(ent, std::iter::once(content_ent));
                 let inner_kind = match nodes[id].layout.scroll_axis {
-                    UiScrollAxis::Vertical => UiWidgetKind::Column,
+                    UiScrollAxis::Vertical | UiScrollAxis::Both => UiWidgetKind::Column,
                     UiScrollAxis::Horizontal => UiWidgetKind::Row,
                 };
                 register_subtree(

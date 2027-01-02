@@ -1,6 +1,6 @@
 use bevy::{input::ButtonState, prelude::*, window::{PrimaryWindow, RequestRedraw, WindowEvent}};
-use hiraku_engine::input::{HirakuPointerInput, HirakuPointerPhase, shortcut::{ClickModifiers, Modifiers, ShortcutKey, ShortcutRouter}};
-use std::collections::VecDeque;
+use hiraku_engine::input::{HirakuPointerId, HirakuPointerInput, HirakuPointerPhase, shortcut::{ClickModifiers, Modifiers, ShortcutKey, ShortcutRouter}};
+use std::collections::{HashMap, VecDeque};
 
 /// WindowEvent preserves the ordering of modifier edges, ordinary keys and mouse releases.
 /// ButtonInput alone has already collapsed all of those into a final frame state.
@@ -8,10 +8,29 @@ use std::collections::VecDeque;
 pub(super) struct CanvasMouse {
     releases: VecDeque<Modifiers>,
     samples: VecDeque<(HirakuPointerInput, Modifiers)>,
+    /// Tracks active primary mouse presses started on the canvas so a release
+    /// outside the canvas (e.g. over letterbox bars) or focus loss cleanly cancels them.
+    pressed_mouse: HashMap<HirakuPointerId, Vec2>,
 }
 
 impl CanvasMouse {
     pub(super) fn write(&mut self, sample: HirakuPointerInput) {
+        if matches!(sample.pointer, HirakuPointerId::Pointer(_)) {
+            match sample.phase {
+                HirakuPointerPhase::Press => {
+                    self.pressed_mouse.insert(sample.pointer, sample.uv);
+                }
+                HirakuPointerPhase::Move => {
+                    if let Some(uv) = self.pressed_mouse.get_mut(&sample.pointer) {
+                        *uv = sample.uv;
+                    }
+                }
+                HirakuPointerPhase::Release | HirakuPointerPhase::Cancel => {
+                    self.pressed_mouse.remove(&sample.pointer);
+                }
+                HirakuPointerPhase::Reproject => {}
+            }
+        }
         let mods = if sample.phase == HirakuPointerPhase::Release {
             self.releases.pop_front().unwrap_or_default()
         } else { Modifiers::default() };
@@ -74,6 +93,32 @@ pub(super) fn flush(mut mouse: ResMut<CanvasMouse>, mut clicked: ResMut<ClickMod
     }
 }
 
+pub(super) fn reconcile_outside_release(
+    buttons: Option<Res<ButtonInput<MouseButton>>>,
+    primary: Query<&Window, With<PrimaryWindow>>,
+    mut mouse: ResMut<CanvasMouse>,
+) {
+    if mouse.pressed_mouse.is_empty() {
+        return;
+    }
+    let window_unfocused = primary.single().is_ok_and(|window| !window.focused);
+    let left_up = buttons.is_some_and(|b| !b.pressed(MouseButton::Left));
+    if !window_unfocused && !left_up {
+        return;
+    }
+    let stranded: Vec<HirakuPointerId> = mouse.pressed_mouse.drain().map(|(id, _)| id).collect();
+    for pointer in stranded {
+        mouse.samples.push_back((
+            HirakuPointerInput {
+                pointer,
+                uv: Vec2::splat(-1.0),
+                phase: HirakuPointerPhase::Cancel,
+            },
+            Modifiers::default(),
+        ));
+    }
+}
+
 pub(super) fn wake(mouse: Res<CanvasMouse>, mut redraw: MessageWriter<RequestRedraw>) {
     if !mouse.samples.is_empty() { redraw.write(RequestRedraw); }
 }
@@ -107,5 +152,50 @@ mod tests {
         shift.press(KeyCode::ShiftLeft);
         assert_eq!(mouse.samples[0].1, Modifiers::from_keys(&shift));
         assert_eq!(mouse.samples[1].1, Modifiers::default());
+    }
+
+    #[test]
+    fn releasing_left_mouse_outside_canvas_emits_cancel_and_wakes() {
+        let mut app = App::new();
+        app.init_resource::<CanvasMouse>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .add_message::<RequestRedraw>()
+            .add_systems(Last, (reconcile_outside_release, wake).chain());
+
+        // Simulate LMB pressed on canvas and still held while dragging outside.
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.world_mut().resource_mut::<CanvasMouse>().write(HirakuPointerInput {
+            pointer: HirakuPointerId::Pointer(0),
+            uv: Vec2::new(0.5, 0.5),
+            phase: HirakuPointerPhase::Press,
+        });
+        app.world_mut().resource_mut::<CanvasMouse>().samples.clear();
+        app.update();
+        assert!(
+            app.world().resource::<CanvasMouse>().samples.is_empty(),
+            "held LMB must stay active while pressed"
+        );
+
+        // Release LMB outside canvas (no `forward_canvas_release` observer fires).
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        app.world_mut()
+            .resource_mut::<Messages<RequestRedraw>>()
+            .clear();
+        app.update();
+
+        let mouse = app.world().resource::<CanvasMouse>();
+        assert_eq!(mouse.samples.len(), 1);
+        assert_eq!(mouse.samples[0].0.pointer, HirakuPointerId::Pointer(0));
+        assert_eq!(mouse.samples[0].0.phase, HirakuPointerPhase::Cancel);
+        assert_eq!(mouse.samples[0].0.uv, Vec2::splat(-1.0));
+        assert!(mouse.pressed_mouse.is_empty());
+        assert!(
+            !app.world().resource::<Messages<RequestRedraw>>().is_empty(),
+            "outside-canvas cancel must wake next frame to flush"
+        );
     }
 }

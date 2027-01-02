@@ -106,7 +106,7 @@ pub(crate) use screen_ui::fit_screen_text;
 pub(crate) use screen_ui::{
     UiEffectMessage, animate_screen_ui, cleanup_stale_screen_ui, handle_screen_buttons,
     handle_screen_image_buttons, handle_screen_scroll, handle_screen_toggles, process_ui_effects,
-    recompose_screen_ui, update_builtin_ui_models, update_ui_reactive_bindings,
+    recompose_screen_ui, step_scroll_motion, update_builtin_ui_models, update_ui_reactive_bindings,
     update_ui_text_bindings,
 };
 use screen_ui::{

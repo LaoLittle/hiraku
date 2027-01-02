@@ -198,6 +198,44 @@ pub(crate) struct InputControl {
     had_local_state: bool,
 }
 
+#[cfg(test)]
+impl InputControl {
+    pub(crate) fn test_slider(entity: Entity, enabled: bool) -> Self {
+        Self {
+            entity,
+            root: entity,
+            spec: InputNode {
+                slider_skin: None,
+                kind: InputKind::Slider {
+                    min: 0.0,
+                    max: 1.0,
+                    vertical: false,
+                },
+                value: StoredValue::Float(0.5),
+                enabled,
+                reactive_enabled: None,
+                layout: crate::ui::ScreenLayout::default(),
+                text_size: None,
+                text_color: None,
+                background: None,
+                reactive_value: None,
+                on_change: None,
+                on_commit: None,
+            },
+            label: entity,
+            fill: None,
+            thumb: None,
+            edit: TextEdit::default(),
+            drag: None,
+            proposal: None,
+            pre_drag_value: None,
+            rendered_revision: u64::MAX,
+            rendered_story_revision: None,
+            had_local_state: false,
+        }
+    }
+}
+
 #[derive(Default, Debug)]
 struct TextEdit {
     text: String,

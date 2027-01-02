@@ -768,6 +768,7 @@ fn materialize_draft_inner(
                         match axis {
                             Axis::Vertical => "vertical",
                             Axis::Horizontal => "horizontal",
+                            Axis::Both => "2D",
                         }
                     )));
                 }
@@ -778,6 +779,7 @@ fn materialize_draft_inner(
                 children,
                 speed: draft.scroll_speed,
                 default_scroll_anchor: draft.default_scroll_anchor,
+                drag_scroll: draft.drag_scroll,
                 layout: draft.layout,
             }))
         }

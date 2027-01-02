@@ -2727,6 +2727,7 @@ pub(crate) fn initialize_scroll_anchors(
         let ready = match initial.axis {
             crate::ui::Axis::Vertical => computed.size().y > 0.0,
             crate::ui::Axis::Horizontal => computed.size().x > 0.0,
+            crate::ui::Axis::Both => computed.size().x > 0.0 && computed.size().y > 0.0,
         };
         if !ready {
             continue;
@@ -2741,6 +2742,7 @@ pub(crate) fn initialize_scroll_anchors(
                 maximum.x * initial.anchor.fraction(),
                 position.y.clamp(0.0, maximum.y),
             ),
+            crate::ui::Axis::Both => maximum * initial.anchor.fraction(),
         };
         if position.0 != next {
             position.0 = next;
@@ -2771,20 +2773,70 @@ pub(crate) fn clamp_scroll_bounds(
     }
 }
 
+/// Exponential momentum friction decay rate (1/s).
+const SCROLL_MOMENTUM_DECAY: f32 = 5.5;
+/// Momentum stops cleanly once speed falls below this threshold (logical px/s).
+const SCROLL_MOMENTUM_STOP_SPEED: f32 = 8.0;
+/// Smooth discrete wheel damping stiffness (1/s).
+const SCROLL_SMOOTH_STIFFNESS: f32 = 20.0;
+/// Smooth wheel snaps to exact target and stops once remaining distance is within this threshold (logical px).
+const SCROLL_SMOOTH_STOP_EPSILON: f32 = 0.25;
+
+fn mask_scroll_axes(v: Vec2, axis: crate::ui::Axis, node: &Node) -> Vec2 {
+    let allow_x = matches!(axis, crate::ui::Axis::Horizontal | crate::ui::Axis::Both)
+        && node.overflow.x == OverflowAxis::Scroll;
+    let allow_y = matches!(axis, crate::ui::Axis::Vertical | crate::ui::Axis::Both)
+        && node.overflow.y == OverflowAxis::Scroll;
+    Vec2::new(
+        if allow_x { v.x } else { 0.0 },
+        if allow_y { v.y } else { 0.0 },
+    )
+}
+
+fn block_bound_velocity(mut velocity: Vec2, current: Vec2, maximum: Vec2) -> Vec2 {
+    if (current.x <= 0.0 && velocity.x < 0.0)
+        || (current.x >= maximum.x && velocity.x > 0.0)
+        || maximum.x <= 0.0
+    {
+        velocity.x = 0.0;
+    }
+    if (current.y <= 0.0 && velocity.y < 0.0)
+        || (current.y >= maximum.y && velocity.y > 0.0)
+        || maximum.y <= 0.0
+    {
+        velocity.y = 0.0;
+    }
+    velocity
+}
+
 pub(crate) fn handle_screen_scroll(
+    mut commands: Commands,
     mut scrolls: MessageReader<PointerScroll>,
-    screen_state: Option<Res<ScreenUiState>>,
-    overlays: Option<Res<OverlayUiState>>,
-    scene: Option<Res<super::SceneSharedState>>,
-    runtime: Option<Res<ScriptRuntimeState>>,
-    pending: Option<Res<super::PendingScriptCommands>>,
+    (screen_state, overlays, scene, runtime, pending, real_time): (
+        Option<Res<ScreenUiState>>,
+        Option<Res<OverlayUiState>>,
+        Option<Res<super::SceneSharedState>>,
+        Option<Res<ScriptRuntimeState>>,
+        Option<Res<super::PendingScriptCommands>>,
+        Option<Res<Time<Real>>>,
+    ),
+    (presses, mut press_cursor, motion_events, mut motion_cursor): (
+        Option<Res<Messages<PointerPress>>>,
+        Local<bevy::ecs::message::MessageCursor<PointerPress>>,
+        Option<Res<Messages<crate::input::ScrollMotionEvent>>>,
+        Local<bevy::ecs::message::MessageCursor<crate::input::ScrollMotionEvent>>,
+    ),
     roots: Query<(), With<ScreenUiRoot>>,
-    mut scrollables: Query<(
-        &ScreenUiScrollable,
-        &ComputedNode,
-        &Node,
-        &mut ScrollPosition,
-    )>,
+    mut scrollables: Query<
+        (
+            &ScreenUiScrollable,
+            &ComputedNode,
+            &Node,
+            &mut ScrollPosition,
+            Option<&mut crate::ui::ScreenUiScrollMotion>,
+        ),
+        Without<UiRetiredContent>,
+    >,
     parents: Query<&ChildOf>,
 ) {
     if !screen_ui_user_input_allowed(
@@ -2793,6 +2845,12 @@ pub(crate) fn handle_screen_scroll(
         pending.as_deref(),
     ) {
         scrolls.clear();
+        if let Some(presses) = presses.as_deref() {
+            let _ = press_cursor.read(presses).count();
+        }
+        if let Some(events) = motion_events.as_deref() {
+            let _ = motion_cursor.read(events).count();
+        }
         return;
     }
     let find_screen_root = |mut entity: Entity| -> Option<Entity> {
@@ -2806,15 +2864,52 @@ pub(crate) fn handle_screen_scroll(
             entity = parent.parent();
         }
     };
+    let admits = |entity: Entity| -> bool {
+        let Some(screen) = screen_state.as_deref() else {
+            return true;
+        };
+        find_screen_root(entity).is_none_or(|root| {
+            screen_root_accepts_input(screen, overlays.as_deref(), root)
+        })
+    };
+
+    // 1. Any new press/touch inside a scrollable cancels active momentum or wheel glide
+    // so the user can "catch" a flinging scroll view cleanly.
+    if let Some(presses) = presses.as_deref() {
+        for press in press_cursor.read(presses) {
+            let mut entity = press.entity;
+            loop {
+                if let Ok((_, _, _, _, motion)) = scrollables.get_mut(entity) {
+                    if admits(entity) && motion.is_some() {
+                        commands
+                            .entity(entity)
+                            .try_remove::<crate::ui::ScreenUiScrollMotion>();
+                    }
+                    break;
+                }
+                let Ok(parent) = parents.get(entity) else {
+                    break;
+                };
+                entity = parent.parent();
+            }
+        }
+    }
+
+    // Track per-entity pending smooth targets written via Commands this frame so multiple
+    // discrete wheel ticks in a single frame accumulate cleanly onto the same target.
+    let mut pending_targets: std::collections::HashMap<Entity, Vec2> =
+        std::collections::HashMap::new();
+
+    // 2. Process wheel/trackpad/drag PointerScroll messages.
     for scroll in scrolls.read() {
         let mut entity = scroll.entity;
         loop {
-            if let Ok((scrollable, computed, node, mut position)) = scrollables.get_mut(entity) {
+            if let Ok((scrollable, computed, node, mut position, motion)) =
+                scrollables.get_mut(entity)
+            {
                 // P1-2 & R2-P1-1: Enforce modal overlay admission on scroll routing so
                 // unadmitted overlays or covered/closing modals never steal scroll events.
-                if let (Some(root), Some(screen)) = (find_screen_root(entity), screen_state.as_deref())
-                    && !screen_root_accepts_input(screen, overlays.as_deref(), root)
-                {
+                if !admits(entity) {
                     break;
                 }
                 let unit = match scroll.unit {
@@ -2826,7 +2921,9 @@ pub(crate) fn handle_screen_scroll(
                 // leave an offset beyond the new end before this input arrives.
                 let current = Vec2::new(position.x, position.y).clamp(Vec2::ZERO, maximum);
                 let delta = match scrollable.axis {
-                    crate::ui::Axis::Vertical => Vec2::new(scroll.x, scroll.y) * unit,
+                    crate::ui::Axis::Vertical | crate::ui::Axis::Both => {
+                        Vec2::new(scroll.x, scroll.y) * unit
+                    }
                     crate::ui::Axis::Horizontal => {
                         // Allow vertical mouse wheels to drive horizontal scroll containers when x == 0.
                         let dx = if scroll.x.abs() > f32::EPSILON {
@@ -2838,9 +2935,94 @@ pub(crate) fn handle_screen_scroll(
                     }
                 };
                 if delta.is_finite() {
-                    let next = (current - delta).clamp(Vec2::ZERO, maximum);
-                    if position.0 != next {
-                        position.0 = next;
+                    match scroll.unit {
+                        MouseScrollUnit::Pixel => {
+                            // Trackpad / touch / drag-scroll stays 100% immediate 1:1 and
+                            // cancels any active momentum or smooth-wheel interpolation.
+                            let had_pending = pending_targets.remove(&entity).is_some();
+                            let had_motion = motion.is_some();
+                            if let Some(mut m) = motion {
+                                m.momentum_velocity = Vec2::ZERO;
+                                m.smooth_target = None;
+                            }
+                            if had_pending || had_motion {
+                                commands
+                                    .entity(entity)
+                                    .try_remove::<crate::ui::ScreenUiScrollMotion>();
+                            }
+                            let next = (current - delta).clamp(Vec2::ZERO, maximum);
+                            if position.0 != next {
+                                position.0 = next;
+                            }
+                        }
+                        MouseScrollUnit::Line => {
+                            if real_time.is_none() {
+                                // Clockless headless test fallback: apply immediately.
+                                let next = (current - delta).clamp(Vec2::ZERO, maximum);
+                                if position.0 != next {
+                                    position.0 = next;
+                                }
+                            } else {
+                                let existing_target = pending_targets
+                                    .get(&entity)
+                                    .copied()
+                                    .or_else(|| motion.as_deref().and_then(|m| m.smooth_target))
+                                    .map(|t| t.clamp(Vec2::ZERO, maximum));
+                                let scroll_delta = -delta;
+                                // Accumulate same-direction rapid wheel ticks onto `existing_target`,
+                                // but immediately rebase from `current` on any axis where the user
+                                // reverses direction mid-glide so reversal feels crisp and responsive.
+                                let base = match existing_target {
+                                    Some(existing) => Vec2::new(
+                                        if scroll_delta.x != 0.0
+                                            && (existing.x - current.x) * scroll_delta.x < 0.0
+                                        {
+                                            current.x
+                                        } else {
+                                            existing.x
+                                        },
+                                        if scroll_delta.y != 0.0
+                                            && (existing.y - current.y) * scroll_delta.y < 0.0
+                                        {
+                                            current.y
+                                        } else {
+                                            existing.y
+                                        },
+                                    ),
+                                    None => current,
+                                };
+                                let target = (base + scroll_delta).clamp(Vec2::ZERO, maximum);
+                                if (target - current).length() <= SCROLL_SMOOTH_STOP_EPSILON {
+                                    let had_pending = pending_targets.remove(&entity).is_some();
+                                    let had_motion = motion.is_some();
+                                    if position.0 != target {
+                                        position.0 = target;
+                                    }
+                                    if let Some(mut m) = motion {
+                                        m.momentum_velocity = Vec2::ZERO;
+                                        m.smooth_target = None;
+                                    }
+                                    if had_pending || had_motion {
+                                        commands
+                                            .entity(entity)
+                                            .try_remove::<crate::ui::ScreenUiScrollMotion>();
+                                    }
+                                } else {
+                                    pending_targets.insert(entity, target);
+                                    if let Some(mut m) = motion {
+                                        m.momentum_velocity = Vec2::ZERO;
+                                        m.smooth_target = Some(target);
+                                    } else {
+                                        commands.entity(entity).try_insert(
+                                            crate::ui::ScreenUiScrollMotion {
+                                                momentum_velocity: Vec2::ZERO,
+                                                smooth_target: Some(target),
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 break;
@@ -2849,6 +3031,174 @@ pub(crate) fn handle_screen_scroll(
                 break;
             };
             entity = parent.parent();
+        }
+    }
+
+    // 3. Process ordered drag-scroll momentum / press-catch events after same-frame drag moves.
+    if let Some(events) = motion_events.as_deref() {
+        for event in motion_cursor.read(events) {
+            match *event {
+                crate::input::ScrollMotionEvent::Cancel { entity } => {
+                    if let Ok((_, _, _, _, mut motion)) = scrollables.get_mut(entity)
+                        && admits(entity)
+                    {
+                        pending_targets.remove(&entity);
+                        if let Some(ref mut m) = motion {
+                            m.momentum_velocity = Vec2::ZERO;
+                            m.smooth_target = None;
+                        }
+                        commands
+                            .entity(entity)
+                            .try_remove::<crate::ui::ScreenUiScrollMotion>();
+                    }
+                }
+                crate::input::ScrollMotionEvent::Fling { entity, velocity } => {
+                    if let Ok((scrollable, computed, node, position, mut motion)) =
+                        scrollables.get_mut(entity)
+                        && admits(entity)
+                    {
+                        let maximum = scroll_limit(computed, node);
+                        let current = position.0.clamp(Vec2::ZERO, maximum);
+                        let masked = mask_scroll_axes(velocity, scrollable.axis, node);
+                        let clamped = block_bound_velocity(
+                            masked.clamp_length_max(crate::input::SCROLL_FLING_MAX_SPEED),
+                            current,
+                            maximum,
+                        );
+                        if clamped.is_finite()
+                            && clamped.length() >= crate::input::SCROLL_FLING_MIN_SPEED
+                        {
+                            pending_targets.remove(&entity);
+                            commands
+                                .entity(entity)
+                                .try_remove::<crate::ui::InitialScrollAnchor>();
+                            if let Some(ref mut m) = motion {
+                                m.momentum_velocity = clamped;
+                                m.smooth_target = None;
+                            } else {
+                                commands.entity(entity).try_insert(
+                                    crate::ui::ScreenUiScrollMotion {
+                                        momentum_velocity: clamped,
+                                        smooth_target: None,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Integrates active touch/drag momentum and smooth discrete-wheel scrolling each frame.
+/// Calls `redraw.request()` ONLY while motion remains unsettled, and removes
+/// `ScreenUiScrollMotion` as soon as settled so idle frames emit 0 redraws.
+pub(crate) fn step_scroll_motion(
+    mut commands: Commands,
+    mut redraw: crate::redraw::Redraw,
+    real_time: Option<Res<Time<Real>>>,
+    screen_state: Option<Res<ScreenUiState>>,
+    overlays: Option<Res<OverlayUiState>>,
+    roots: Query<(), With<ScreenUiRoot>>,
+    parents: Query<&ChildOf>,
+    mut scrollables: Query<
+        (
+            Entity,
+            &ScreenUiScrollable,
+            &ComputedNode,
+            &Node,
+            &mut ScrollPosition,
+            &mut crate::ui::ScreenUiScrollMotion,
+        ),
+        Without<UiRetiredContent>,
+    >,
+) {
+    let Some(real_time) = real_time else {
+        return;
+    };
+    let dt = real_time.delta_secs();
+    let find_screen_root = |mut entity: Entity| -> Option<Entity> {
+        loop {
+            if roots.contains(entity) {
+                return Some(entity);
+            }
+            let Ok(parent) = parents.get(entity) else {
+                return None;
+            };
+            entity = parent.parent();
+        }
+    };
+    for (entity, scrollable, computed, node, mut position, mut motion) in &mut scrollables {
+        if let (Some(root), Some(screen)) = (find_screen_root(entity), screen_state.as_deref())
+            && !screen_root_accepts_input(screen, overlays.as_deref(), root)
+        {
+            commands
+                .entity(entity)
+                .try_remove::<crate::ui::ScreenUiScrollMotion>();
+            continue;
+        }
+        let maximum = scroll_limit(computed, node);
+        let mut current = position.0.clamp(Vec2::ZERO, maximum);
+        let mut still_moving = false;
+
+        if let Some(raw_target) = motion.smooth_target {
+            let target = raw_target.clamp(Vec2::ZERO, maximum);
+            let remaining = target - current;
+            if !remaining.is_finite() || remaining.length() <= SCROLL_SMOOTH_STOP_EPSILON {
+                current = target;
+                motion.smooth_target = None;
+            } else if dt > 0.0 && dt.is_finite() {
+                let alpha = 1.0 - (-SCROLL_SMOOTH_STIFFNESS * dt).exp();
+                let next = (current + remaining * alpha).clamp(Vec2::ZERO, maximum);
+                if (target - next).length() <= SCROLL_SMOOTH_STOP_EPSILON {
+                    current = target;
+                    motion.smooth_target = None;
+                } else {
+                    current = next;
+                    motion.smooth_target = Some(target);
+                    still_moving = true;
+                }
+            } else {
+                motion.smooth_target = Some(target);
+                still_moving = true;
+            }
+        }
+
+        let mut velocity = mask_scroll_axes(motion.momentum_velocity, scrollable.axis, node);
+        if !velocity.is_finite() || velocity.length() < SCROLL_MOMENTUM_STOP_SPEED {
+            velocity = Vec2::ZERO;
+        } else if dt > 0.0 && dt.is_finite() {
+            let decay = (-SCROLL_MOMENTUM_DECAY * dt).exp();
+            let step = velocity * (1.0 - decay) / SCROLL_MOMENTUM_DECAY;
+            let raw_next = current + step;
+            let next = raw_next.clamp(Vec2::ZERO, maximum);
+            velocity = block_bound_velocity(velocity * decay, raw_next, maximum);
+            current = next;
+            if velocity.length() < SCROLL_MOMENTUM_STOP_SPEED {
+                velocity = Vec2::ZERO;
+            } else {
+                still_moving = true;
+            }
+        } else {
+            velocity = block_bound_velocity(velocity, current, maximum);
+            if velocity.length() < SCROLL_MOMENTUM_STOP_SPEED {
+                velocity = Vec2::ZERO;
+            } else {
+                still_moving = true;
+            }
+        }
+        motion.momentum_velocity = velocity;
+
+        if position.0 != current {
+            position.0 = current;
+        }
+        if still_moving {
+            redraw.request();
+        } else {
+            commands
+                .entity(entity)
+                .try_remove::<crate::ui::ScreenUiScrollMotion>();
         }
     }
 }

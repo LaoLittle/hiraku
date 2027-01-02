@@ -116,7 +116,7 @@ impl Plugin for HirakuPresentationPlugin {
         .add_systems(First, shortcuts::flush.in_set(hiraku_engine::input::HirakuHostInput).run_if(launcher::in_game))
         .add_systems(PreUpdate, shortcuts::collect.after(bevy::input::InputSystems)
             .before(bridge_host_actions).before(bevy::picking::PickingSystems::Hover).run_if(launcher::in_game))
-        .add_systems(Last, shortcuts::wake.run_if(launcher::in_game))
+        .add_systems(Last, (shortcuts::reconcile_outside_release, shortcuts::wake).chain().run_if(launcher::in_game))
         .add_systems(Update, present_hiraku_canvas.run_if(launcher::in_game))
         .add_systems(
             Last,

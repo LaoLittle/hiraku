@@ -1741,6 +1741,22 @@ mod native_ui {
         Ok(node)
     }
 
+    #[hks(name = "dragScroll", receiver, label = "Drag Scroll", fluent(group = "Scroll", order = 62))]
+    fn ui_drag_scroll(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+        #[hks(label = "Enabled")] enabled: Option<bool>,
+    ) -> Result<UiNodeHandle, NativeError> {
+        let draft = context.node_mut(node)?;
+        if !matches!(draft.kind, UiDraftKind::Scrollable(_)) {
+            return Err(NativeError::message(
+                "dragScroll requires scroll",
+            ));
+        }
+        draft.drag_scroll = enabled.unwrap_or(true);
+        Ok(node)
+    }
+
     #[hks(name = "checked", receiver, label = "Checked Content", role = "contentBuilder", fluent(group = "Content", order = 80))]
     fn ui_checked(
         context: &mut UiVmContext,

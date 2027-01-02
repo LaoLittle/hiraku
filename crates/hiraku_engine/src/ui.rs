@@ -315,12 +315,15 @@ pub(crate) enum Axis {
     #[default]
     Vertical,
     Horizontal,
+    Both,
 }
 impl Axis {
     #[getter]
     fn vertical() -> Axis { Self::Vertical }
     #[getter]
     fn horizontal() -> Axis { Self::Horizontal }
+    #[getter]
+    fn both() -> Axis { Self::Both }
 }
 }
 
@@ -887,6 +890,8 @@ pub(crate) struct ScrollableNode {
     pub(crate) speed: f32,
     #[serde(default)]
     pub(crate) default_scroll_anchor: ScrollAnchor,
+    #[serde(default)]
+    pub(crate) drag_scroll: bool,
     #[serde(default)]
     pub(crate) layout: ScreenLayout,
 }
@@ -1814,6 +1819,17 @@ pub(crate) struct ScreenUiImageButton {
 pub(crate) struct ScreenUiScrollable {
     pub(crate) speed: f32,
     pub(crate) axis: Axis,
+    pub(crate) drag_scroll: bool,
+}
+
+/// Active autonomous scroll motion (touch/drag inertia or smooth wheel damping).
+/// Attached only while moving and removed immediately once settled so idle frames emit 0 redraws.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub(crate) struct ScreenUiScrollMotion {
+    /// Active drag/touch fling velocity in scroll-offset logical px/s.
+    pub(crate) momentum_velocity: Vec2,
+    /// Target scroll offset for smooth discrete mouse-wheel (`MouseScrollUnit::Line`) scrolling.
+    pub(crate) smooth_target: Option<Vec2>,
 }
 
 #[derive(Component)]

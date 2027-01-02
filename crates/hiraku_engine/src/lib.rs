@@ -459,7 +459,7 @@ use scene::{
     apply_live_audio_settings, cleanup_stale_screen_ui, complete_movie_waits, drive_story_runtime,
     handle_choice_action_input, handle_choice_buttons, handle_runtime_menu_buttons,
     handle_screen_buttons, handle_screen_image_buttons, handle_screen_scroll,
-    handle_screen_toggles, poll_pending_character_shows, poll_voice_playback, prepare_bgm_preludes,
+    handle_screen_toggles, step_scroll_motion, poll_pending_character_shows, poll_voice_playback, prepare_bgm_preludes,
     process_script_commands, process_ui_effects, reconcile_restored_bgm,
     reconcile_restored_characters, poll_story_completions, setup_stage, sync_scene_snapshot,
     tick_animation_waits, tick_pending_waits, update_builtin_ui_models,
@@ -881,6 +881,7 @@ impl Plugin for HirakuPlugin {
             .init_resource::<HdpVolumeLoads>()
             .add_message::<input::HirakuPointerInput>()
             .add_message::<input::HirakuScrollInput>()
+            .add_message::<input::ScrollMotionEvent>()
             .add_message::<input::HirakuActionInput>()
             .add_message::<input::HirakuTextInput>()
             .add_message::<ScriptResponseMessage>()
@@ -916,6 +917,7 @@ impl Plugin for HirakuPlugin {
                 .after(input::HirakuHostInput)
                 .before(input::bridge_virtual_pointers))
             .add_systems(First, input::bridge_virtual_pointers
+                .after(bevy::time::TimeSystems)
                 .after(display::DisplayAspectSync)
                 .after(input::HirakuHostInput)
                 .before(bevy::picking::PickingSystems::Input))
@@ -1154,6 +1156,7 @@ pub fn unload_runtime_session(world: &mut World) {
 
     clear_messages::<input::HirakuPointerInput>(world);
     clear_messages::<input::HirakuScrollInput>(world);
+    clear_messages::<input::ScrollMotionEvent>(world);
     clear_messages::<input::HirakuActionInput>(world);
     clear_messages::<input::HirakuTextInput>(world);
     clear_messages::<ScriptResponseMessage>(world);
@@ -1201,6 +1204,7 @@ fn register_runtime_frame(app: &mut App) {
         handle_screen_buttons,
         handle_screen_image_buttons,
         handle_screen_scroll,
+        step_scroll_motion,
         handle_screen_toggles,
         handle_choice_buttons,
         handle_choice_action_input,

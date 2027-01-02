@@ -2641,3 +2641,479 @@ fn real_taffy_text_layout_invariants_for_row_scroll_maxsize_and_weighted_cells()
     );
     assert_eq!(size_of(weighted_leaf), weighted_size);
 }
+
+#[test]
+fn scroll_axis_both_layout_anchors_clamping_and_weight_rejection() {
+    // 1. `.weight(...)` on a direct child of `scroll(.both)` must be rejected clearly.
+    let bad = eval_result(
+        "box { scroll(.both) { box {}.weight(1) }.size(200, 150) }",
+        UiContext::default(),
+        &TextureCatalog::default(),
+    );
+    let err = bad.expect_err("weight inside scroll(.both) must fail").to_string();
+    assert!(
+        err.contains("weight") && err.contains("scroll"),
+        "expected clear weight-in-scroll error, got: {err}"
+    );
+
+    // 2. `.dragScroll` on non-scroll node must fail; `.dragScroll()` / `.dragScroll(true/false)` on scroll works.
+    assert!(
+        eval_result(
+            "box {}.dragScroll(true)",
+            UiContext::default(),
+            &TextureCatalog::default(),
+        )
+        .is_err(),
+        "dragScroll on non-scroll container must fail"
+    );
+
+    // 3. Layout, overflow merge, dragScroll flags, and InitialScrollAnchor (.start / .center / .end).
+    let screen = eval(
+        r#"
+        column {
+            scroll(.both) {
+                box {}.size(600, 400)
+            }.clip().size(200, 150).padding(10).gap(8).initialScroll(.start)
+            scroll(.both) {
+                box {}.size(600, 400)
+            }.size(200, 150).initialScroll(.center).dragScroll()
+            scroll(.both) {
+                box {}.size(600, 400)
+            }.size(200, 150).initialScroll(.end).dragScroll(false)
+        }
+        "#,
+    );
+    let mut app = make_app();
+    app.add_systems(
+        Update,
+        (initialize_scroll_anchors, handle_screen_scroll).chain(),
+    );
+    let (root, _, col) = mount_spec(&mut app, &screen, true);
+    app.world_mut().resource_mut::<ScreenUiState>().active_root = Some(root);
+    let scrolls: Vec<Entity> = app.world().get::<Children>(col).unwrap().iter().collect();
+    assert_eq!(scrolls.len(), 3);
+    let [vp_start, vp_center, vp_end] = [scrolls[0], scrolls[1], scrolls[2]];
+
+    // Viewport overflow must be Overflow::scroll() even with `.clip()` chained.
+    assert_eq!(
+        app.world().get::<Node>(vp_start).unwrap().overflow,
+        Overflow::scroll()
+    );
+    // drag_scroll defaults to false, `.dragScroll()` sets true, `.dragScroll(false)` sets false.
+    assert!(!app.world().get::<ScreenUiScrollable>(vp_start).unwrap().drag_scroll);
+    assert!(app.world().get::<ScreenUiScrollable>(vp_center).unwrap().drag_scroll);
+    assert!(!app.world().get::<ScreenUiScrollable>(vp_end).unwrap().drag_scroll);
+
+    // Content container: Flex Column, Auto x Auto, flex_shrink = 0.0, padding & row_gap applied.
+    let content = app.world().get::<Children>(vp_start).unwrap()[0];
+    let content_node = app.world().get::<Node>(content).unwrap();
+    assert_eq!(content_node.display, Display::Flex);
+    assert_eq!(content_node.flex_direction, FlexDirection::Column);
+    assert_eq!(content_node.width, Val::Auto);
+    assert_eq!(content_node.height, Val::Auto);
+    assert_eq!(content_node.flex_shrink, 0.0);
+    assert_eq!(content_node.padding, UiRect::all(px(10.0)));
+    assert_eq!(content_node.row_gap, px(8.0));
+    let child = app.world().get::<Children>(content).unwrap()[0];
+    assert_eq!(app.world().get::<Node>(child).unwrap().flex_shrink, 0.0);
+
+    // ComputedNode: 200x150 viewport with 600x400 content -> max scroll = (400, 250).
+    for vp in [vp_start, vp_center, vp_end] {
+        app.world_mut().entity_mut(vp).insert(ComputedNode {
+            size: Vec2::new(200.0, 150.0),
+            content_size: Vec2::new(600.0, 400.0),
+            inverse_scale_factor: 1.0,
+            ..default()
+        });
+    }
+    app.update();
+
+    assert_eq!(
+        app.world().get::<ScrollPosition>(vp_start).unwrap().0,
+        Vec2::ZERO
+    );
+    assert_eq!(
+        app.world().get::<ScrollPosition>(vp_center).unwrap().0,
+        Vec2::new(200.0, 125.0)
+    );
+    assert_eq!(
+        app.world().get::<ScrollPosition>(vp_end).unwrap().0,
+        Vec2::new(400.0, 250.0)
+    );
+
+    // 2D Pixel scroll applies both x & y and clamps to [0, (400, 250)].
+    let send_pixel = |app: &mut App, entity: Entity, x: f32, y: f32| {
+        app.world_mut().write_message(PointerScroll {
+            entity,
+            pointer: Pointer::new(
+                bevy::picking::pointer::PointerId::Mouse,
+                bevy::picking::pointer::Location {
+                    target: bevy::camera::NormalizedRenderTarget::None {
+                        width: 200,
+                        height: 150,
+                    },
+                    position: Vec2::ZERO,
+                },
+            ),
+            unit: MouseScrollUnit::Pixel,
+            x,
+            y,
+            hit: bevy::picking::backend::HitData {
+                camera: root,
+                depth: 0.0,
+                position: None,
+                normal: None,
+                extra: None,
+            },
+            phase: bevy::input::touch::TouchPhase::Moved,
+        });
+    };
+    send_pixel(&mut app, vp_start, -120.0, -75.0);
+    app.update();
+    assert_eq!(
+        app.world().get::<ScrollPosition>(vp_start).unwrap().0,
+        Vec2::new(120.0, 75.0)
+    );
+    send_pixel(&mut app, vp_start, -999.0, -999.0);
+    app.update();
+    assert_eq!(
+        app.world().get::<ScrollPosition>(vp_start).unwrap().0,
+        Vec2::new(400.0, 250.0)
+    );
+    send_pixel(&mut app, vp_start, 999.0, 999.0);
+    app.update();
+    assert_eq!(
+        app.world().get::<ScrollPosition>(vp_start).unwrap().0,
+        Vec2::ZERO
+    );
+}
+
+#[test]
+fn scroll_momentum_decelerates_clamps_catches_on_press_and_idles_with_zero_redraws() {
+    use bevy::ecs::message::MessageCursor;
+    use bevy::window::RequestRedraw;
+
+    let screen = eval(
+        r#"
+        scroll(.both) {
+            box {}.size(800, 1200)
+        }.size(200, 200)
+        "#,
+    );
+    let mut app = make_app();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        Duration::from_millis(16),
+    ))
+    .add_message::<PointerPress>()
+    .add_message::<crate::input::ScrollMotionEvent>()
+    .add_systems(Update, (handle_screen_scroll, step_scroll_motion).chain());
+
+    let (root, _, vp) = mount_spec(&mut app, &screen, true);
+    app.world_mut().resource_mut::<ScreenUiState>().active_root = Some(root);
+    let content = app.world().get::<Children>(vp).unwrap()[0];
+    let child = app.world().get::<Children>(content).unwrap()[0];
+    app.world_mut().entity_mut(vp).insert(ComputedNode {
+        size: Vec2::new(200.0, 200.0),
+        content_size: Vec2::new(800.0, 1200.0),
+        inverse_scale_factor: 1.0,
+        ..default()
+    });
+    let mut redraws = MessageCursor::<RequestRedraw>::default();
+    app.update();
+    let _ = redraws
+        .read(app.world().resource::<Messages<RequestRedraw>>())
+        .count();
+
+    // 1. Fling along both axes: decelerates smoothly, clamps X when hitting bound while Y keeps gliding.
+    // Set x near max (590 / 600) so X hits bound immediately while Y continues to glide.
+    app.world_mut().get_mut::<ScrollPosition>(vp).unwrap().0 = Vec2::new(590.0, 50.0);
+    app.world_mut()
+        .write_message(crate::input::ScrollMotionEvent::Fling {
+            entity: vp,
+            velocity: Vec2::new(900.0, 1200.0),
+        });
+    app.update();
+
+    let pos1 = app.world().get::<ScrollPosition>(vp).unwrap().0;
+    assert_eq!(pos1.x, 600.0, "X must clamp cleanly at max bound");
+    assert!(pos1.y > 60.0, "Y must advance under momentum, got {}", pos1.y);
+    let motion1 = app
+        .world()
+        .get::<crate::ui::ScreenUiScrollMotion>(vp)
+        .expect("momentum still active on Y");
+    assert_eq!(motion1.momentum_velocity.x, 0.0, "X velocity must zero on bound hit");
+    assert!(motion1.momentum_velocity.y > 0.0, "Y velocity must continue gliding");
+    assert!(
+        redraws
+            .read(app.world().resource::<Messages<RequestRedraw>>())
+            .count()
+            > 0,
+        "active momentum must request redraws"
+    );
+
+    // Step until momentum settles naturally.
+    for _ in 0..120 {
+        app.update();
+    }
+    let settled = app.world().get::<ScrollPosition>(vp).unwrap().0;
+    assert!(
+        settled.y > pos1.y + 100.0 && settled.y < 1000.0,
+        "momentum must glide and decelerate to rest before the far end, got {}",
+        settled.y
+    );
+    assert!(
+        app.world().get::<crate::ui::ScreenUiScrollMotion>(vp).is_none(),
+        "settled momentum must remove ScreenUiScrollMotion"
+    );
+    // Drain any redraws up to settling, then verify subsequent idle frames emit 0 RequestRedraw.
+    let _ = redraws
+        .read(app.world().resource::<Messages<RequestRedraw>>())
+        .count();
+    for _ in 0..3 {
+        app.update();
+    }
+    assert_eq!(
+        redraws
+            .read(app.world().resource::<Messages<RequestRedraw>>())
+            .count(),
+        0,
+        "settled momentum must produce 0 idle RequestRedraw"
+    );
+
+    // 2. Press-to-catch: pressing a child inside the flinging scrollable stops momentum immediately.
+    app.world_mut()
+        .write_message(crate::input::ScrollMotionEvent::Fling {
+            entity: vp,
+            velocity: Vec2::new(0.0, 1500.0),
+        });
+    app.update();
+    assert!(app.world().get::<crate::ui::ScreenUiScrollMotion>(vp).is_some());
+    let before_catch = app.world().get::<ScrollPosition>(vp).unwrap().0;
+
+    app.world_mut().write_message(PointerPress {
+        entity: child,
+        pointer: Pointer::new(
+            bevy::picking::pointer::PointerId::Mouse,
+            bevy::picking::pointer::Location {
+                target: bevy::camera::NormalizedRenderTarget::None {
+                    width: 200,
+                    height: 200,
+                },
+                position: Vec2::new(50.0, 50.0),
+            },
+        ),
+        button: PointerButton::Primary,
+        hit: bevy::picking::backend::HitData {
+            camera: root,
+            depth: 0.0,
+            position: None,
+            normal: None,
+            extra: None,
+        },
+        count: 1,
+    });
+    let _ = redraws
+        .read(app.world().resource::<Messages<RequestRedraw>>())
+        .count();
+    app.update();
+
+    assert!(
+        app.world().get::<crate::ui::ScreenUiScrollMotion>(vp).is_none(),
+        "press on child must catch and remove active momentum"
+    );
+    assert_eq!(
+        app.world().get::<ScrollPosition>(vp).unwrap().0,
+        before_catch,
+        "caught scroll view must stop immediately without drifting further"
+    );
+    assert_eq!(
+        redraws
+            .read(app.world().resource::<Messages<RequestRedraw>>())
+            .count(),
+        0,
+        "caught scroll view must emit 0 redraws"
+    );
+}
+
+#[test]
+fn smooth_line_wheel_scroll_interpolates_and_pixel_scroll_is_immediate_with_zero_idle_redraws() {
+    use bevy::ecs::message::MessageCursor;
+    use bevy::window::RequestRedraw;
+
+    let screen = eval(
+        r#"
+        scroll(.vertical) {
+            box {}.size(200, 1200)
+        }.size(200, 200).scrollSpeed(60)
+        "#,
+    );
+    let mut app = make_app();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        Duration::from_millis(16),
+    ))
+    .add_message::<crate::input::ScrollMotionEvent>()
+    .add_systems(Update, (handle_screen_scroll, step_scroll_motion).chain());
+
+    let (root, _, vp) = mount_spec(&mut app, &screen, true);
+    app.world_mut().resource_mut::<ScreenUiState>().active_root = Some(root);
+    app.world_mut().entity_mut(vp).insert(ComputedNode {
+        size: Vec2::new(200.0, 200.0),
+        content_size: Vec2::new(200.0, 1200.0),
+        inverse_scale_factor: 1.0,
+        ..default()
+    });
+    let mut redraws = MessageCursor::<RequestRedraw>::default();
+    app.update();
+    let _ = redraws
+        .read(app.world().resource::<Messages<RequestRedraw>>())
+        .count();
+
+    let send_scroll = |app: &mut App, unit: MouseScrollUnit, y: f32| {
+        app.world_mut().write_message(PointerScroll {
+            entity: vp,
+            pointer: Pointer::new(
+                bevy::picking::pointer::PointerId::Mouse,
+                bevy::picking::pointer::Location {
+                    target: bevy::camera::NormalizedRenderTarget::None {
+                        width: 200,
+                        height: 200,
+                    },
+                    position: Vec2::ZERO,
+                },
+            ),
+            unit,
+            x: 0.0,
+            y,
+            hit: bevy::picking::backend::HitData {
+                camera: root,
+                depth: 0.0,
+                position: None,
+                normal: None,
+                extra: None,
+            },
+            phase: bevy::input::touch::TouchPhase::Moved,
+        });
+    };
+
+    // 1. Discrete Line wheel tick (-1.0 * 60px = +60px target): moves part-way on frame 1!
+    send_scroll(&mut app, MouseScrollUnit::Line, -1.0);
+    app.update();
+    let after_f1 = app.world().get::<ScrollPosition>(vp).unwrap().y;
+    assert!(
+        after_f1 > 5.0 && after_f1 < 50.0,
+        "Line wheel scroll must smoothly interpolate on frame 1, got {after_f1}"
+    );
+    assert!(
+        redraws
+            .read(app.world().resource::<Messages<RequestRedraw>>())
+            .count()
+            > 0
+    );
+
+    // Second rapid Line tick accumulates cleanly to exact 120.0px target!
+    send_scroll(&mut app, MouseScrollUnit::Line, -1.0);
+    for _ in 0..60 {
+        app.update();
+    }
+    assert_eq!(
+        app.world().get::<ScrollPosition>(vp).unwrap().y,
+        120.0,
+        "smooth Line wheel scroll must snap exact to accumulated target 120.0"
+    );
+    assert!(
+        app.world().get::<crate::ui::ScreenUiScrollMotion>(vp).is_none(),
+        "settled smooth wheel must remove ScreenUiScrollMotion"
+    );
+    let _ = redraws
+        .read(app.world().resource::<Messages<RequestRedraw>>())
+        .count();
+    for _ in 0..3 {
+        app.update();
+    }
+    assert_eq!(
+        redraws
+            .read(app.world().resource::<Messages<RequestRedraw>>())
+            .count(),
+        0,
+        "settled smooth wheel scroll must produce 0 idle RequestRedraw"
+    );
+
+    // 2. Pixel scroll interrupts an active Line smooth glide and moves 100% immediately 1:1.
+    send_scroll(&mut app, MouseScrollUnit::Line, -2.0); // queues target = 240.0
+    app.update();
+    let mid_glide = app.world().get::<ScrollPosition>(vp).unwrap().y;
+    assert!(mid_glide > 120.0 && mid_glide < 240.0);
+    assert!(app.world().get::<crate::ui::ScreenUiScrollMotion>(vp).is_some());
+
+    send_scroll(&mut app, MouseScrollUnit::Pixel, -15.0);
+    let _ = redraws
+        .read(app.world().resource::<Messages<RequestRedraw>>())
+        .count();
+    app.update();
+    let after_pixel = app.world().get::<ScrollPosition>(vp).unwrap().y;
+    assert!(
+        (after_pixel - (mid_glide + 15.0)).abs() < 1e-3,
+        "Pixel scroll must apply 1:1 immediately ({mid_glide} + 15), got {after_pixel}"
+    );
+    assert!(
+        app.world().get::<crate::ui::ScreenUiScrollMotion>(vp).is_none(),
+        "Pixel scroll must cancel active smooth wheel motion"
+    );
+    assert_eq!(
+        redraws
+            .read(app.world().resource::<Messages<RequestRedraw>>())
+            .count(),
+        0,
+        "immediate Pixel scroll must not schedule follow-up idle redraws"
+    );
+
+    // 3. Reversing wheel direction mid-smooth immediately rebases from `current` instead of
+    //    continuing in the old direction.
+    app.world_mut().get_mut::<ScrollPosition>(vp).unwrap().y = 0.0;
+    for _ in 0..5 {
+        send_scroll(&mut app, MouseScrollUnit::Line, -1.0); // queues target = 300.0
+    }
+    app.update();
+    let down_pos = app.world().get::<ScrollPosition>(vp).unwrap().y;
+    assert!(down_pos > 50.0 && down_pos < 200.0, "got {down_pos}");
+
+    // Reverse upward by 1 Line tick (+60px upward -> target should be down_pos - 60, NOT 240!).
+    send_scroll(&mut app, MouseScrollUnit::Line, 1.0);
+    app.update();
+    let reversed_pos = app.world().get::<ScrollPosition>(vp).unwrap().y;
+    assert!(
+        reversed_pos < down_pos,
+        "reversing wheel direction mid-smooth must immediately scroll upward ({reversed_pos} < {down_pos})"
+    );
+    for _ in 0..60 {
+        app.update();
+    }
+    let expected_reversed = (down_pos - 60.0).max(0.0);
+    assert!(
+        (app.world().get::<ScrollPosition>(vp).unwrap().y - expected_reversed).abs() < 1e-3,
+        "reversed smooth wheel must settle at rebased target {expected_reversed}, got {}",
+        app.world().get::<ScrollPosition>(vp).unwrap().y
+    );
+
+    // 4. Same-frame Line + Pixel on a stationary scrollable: Pixel supersedes the deferred
+    //    Line insert so no stale ScreenUiScrollMotion remains.
+    app.world_mut().get_mut::<ScrollPosition>(vp).unwrap().y = 100.0;
+    send_scroll(&mut app, MouseScrollUnit::Line, -2.0);
+    send_scroll(&mut app, MouseScrollUnit::Pixel, -10.0);
+    let _ = redraws
+        .read(app.world().resource::<Messages<RequestRedraw>>())
+        .count();
+    app.update();
+    assert_eq!(app.world().get::<ScrollPosition>(vp).unwrap().y, 110.0);
+    assert!(
+        app.world().get::<crate::ui::ScreenUiScrollMotion>(vp).is_none(),
+        "same-frame Pixel after Line must cancel deferred ScreenUiScrollMotion"
+    );
+    assert_eq!(
+        redraws
+            .read(app.world().resource::<Messages<RequestRedraw>>())
+            .count(),
+        0,
+        "same-frame Line+Pixel must not leave idle redraws"
+    );
+}
