@@ -3408,6 +3408,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 }
                 let direct = self.direct_callee;
                 self.direct_callee = false;
+                let object_syntax = object;
                 let object = self.lower_expression(object);
                 self.direct_callee = direct;
                 // A failed or diverging receiver cannot yield a member value.
@@ -3423,14 +3424,6 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     && let Some(builtin) = manifest.resolve_selector(owner_name, name)
                 {
                     self.check_literal_reference(builtin, expression.span);
-                }
-                if !self.direct_callee
-                    && (self.protocol_methods.contains_key(&(object.ty, member))
-                        || self
-                            .external_protocol_methods
-                            .contains_key(&(object.ty, member)))
-                {
-                    self.error("taking a bound protocol method as a value is not supported; use a closure that calls the method", expression.span);
                 }
                 let safe = matches!(expression.kind, ExprKind::SafeMember { .. });
                 let getter = self.symbol(&format!("get#{name}"));
@@ -3462,10 +3455,186 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     ScriptType::Optional(inner) => inner.as_ref().clone(),
                     other => other.clone(),
                 };
+                if safe {
+                    let inner_ty_id = self.types.intern(inner_member_ty.clone());
+                    let local_getter = self.methods.get(&(inner_ty_id, getter)).copied();
+                    let ext_getter = if local_getter.is_none() {
+                        self.external_methods.get(&(inner_ty_id, getter)).copied()
+                    } else {
+                        None
+                    };
+                    if local_getter.is_some() || ext_getter.is_some() {
+                        let span = expression.span;
+                        let is_opt = matches!(self.expression_type(object), ScriptType::Optional(_));
+                        let call_on = |this: &mut Self, recv: &'hir HirExpr<'hir>| {
+                            if let Some(id) = local_getter {
+                                this.accessor_call(id, &[recv], span)
+                            } else {
+                                this.external_accessor_call(ext_getter.unwrap(), &[recv], span)
+                            }
+                        };
+                        if !is_opt {
+                            let call = call_on(self, object);
+                            let opt_ty = ScriptType::Optional(Box::new(self.expression_type(call).clone()));
+                            return self.alloc_expression(
+                                HirExprKind::OptionalSome(call),
+                                opt_ty,
+                                span,
+                            );
+                        }
+                        let obj_ty = self.expression_type(object).clone();
+                        let local = self.declare_hidden_local(obj_ty.clone(), span);
+                        let bind_stmt = self.arena.alloc(HirStmt {
+                            kind: HirStmtKind::Let {
+                                local,
+                                value: object,
+                                commit: None,
+                            },
+                            span,
+                        });
+                        let check_local =
+                            self.alloc_expression(HirExprKind::Local(local), obj_ty.clone(), span);
+                        let null_lit = self.alloc_expression(
+                            HirExprKind::Literal(HirLiteral::Null),
+                            ScriptType::Optional(Box::new(ScriptType::Never)),
+                            span,
+                        );
+                        let cond = self.alloc_expression(
+                            HirExprKind::Binary {
+                                left: check_local,
+                                op: BinaryOp::NotEqual,
+                                right: null_lit,
+                            },
+                            ScriptType::Bool,
+                            span,
+                        );
+                        let unwrap_local =
+                            self.alloc_expression(HirExprKind::Local(local), obj_ty, span);
+                        let unwrapped = self.alloc_expression(
+                            HirExprKind::NonNull(unwrap_local),
+                            inner_member_ty.clone(),
+                            span,
+                        );
+                        let call = call_on(self, unwrapped);
+                        let opt_ty = ScriptType::Optional(Box::new(self.expression_type(call).clone()));
+                        let some_expr = self.alloc_expression(
+                            HirExprKind::OptionalSome(call),
+                            opt_ty.clone(),
+                            span,
+                        );
+                        let none_expr = self.alloc_expression(
+                            HirExprKind::Literal(HirLiteral::Null),
+                            opt_ty.clone(),
+                            span,
+                        );
+                        let then_stmt = self.arena.alloc(HirStmt {
+                            kind: HirStmtKind::Expr(some_expr),
+                            span,
+                        });
+                        let else_stmt = self.arena.alloc(HirStmt {
+                            kind: HirStmtKind::Expr(none_expr),
+                            span,
+                        });
+                        let if_expr = self.alloc_expression(
+                            HirExprKind::If {
+                                condition: cond,
+                                then_block: self.arena.alloc(HirBlock {
+                                    statements: self.arena.alloc_slice_copy(&[then_stmt]),
+                                    span,
+                                }),
+                                else_block: self.arena.alloc(HirBlock {
+                                    statements: self.arena.alloc_slice_copy(&[else_stmt]),
+                                    span,
+                                }),
+                            },
+                            opt_ty.clone(),
+                            span,
+                        );
+                        let if_stmt = self.arena.alloc(HirStmt {
+                            kind: HirStmtKind::Expr(if_expr),
+                            span,
+                        });
+                        let block = self.arena.alloc(HirBlock {
+                            statements: self.arena.alloc_slice_copy(&[bind_stmt, if_stmt]),
+                            span,
+                        });
+                        return self.alloc_inline_block(block, opt_ty, span);
+                    }
+                }
                 let has_bound_method = self.methods.contains_key(&(object.ty, member))
                     || self.external_methods.contains_key(&(object.ty, member))
                     || self.protocol_methods.contains_key(&(object.ty, member))
                     || self.external_protocol_methods.contains_key(&(object.ty, member));
+                if !self.direct_callee {
+                    let has_stored_field = match &inner_member_ty {
+                        ScriptType::Struct { fields, .. }
+                        | ScriptType::Record(fields)
+                        | ScriptType::PartialRecord(fields) => fields.contains_key(name),
+                        _ => false,
+                    };
+                    if !has_stored_field {
+                        let inner_ty_id = self.types.intern(inner_member_ty.clone());
+                        let has_inner_method = self.methods.contains_key(&(inner_ty_id, member))
+                            || self.external_methods.contains_key(&(inner_ty_id, member))
+                            || self.protocol_methods.contains_key(&(inner_ty_id, member))
+                            || self
+                                .external_protocol_methods
+                                .contains_key(&(inner_ty_id, member))
+                            || self.static_methods.contains_key(&(inner_ty_id, member));
+                        let is_method = has_bound_method
+                            || has_inner_method
+                            || self.static_methods.contains_key(&(object.ty, member))
+                            || matches!(
+                                &inner_member_ty,
+                                ScriptType::TypeParameter(param)
+                                    if self
+                                        .witness_locals
+                                        .iter()
+                                        .any(|(w, _)| w.parameter == *param && w.method == member)
+                            )
+                            || match &inner_member_ty {
+                                ScriptType::Named(owner) => self
+                                    .manifest
+                                    .zip(self.symbols.resolve(*owner))
+                                    .and_then(|(manifest, owner_name)| {
+                                        manifest.resolve_selector(owner_name, name).filter(|&b| {
+                                            manifest
+                                                .signature(b)
+                                                .is_some_and(|s| s.receiver.is_some())
+                                        })
+                                    })
+                                    .is_some(),
+                                _ => false,
+                            }
+                            || self.manifest.is_some_and(|manifest| {
+                                manifest.resolve(name).is_some_and(|b| {
+                                    manifest
+                                        .signature(b)
+                                        .and_then(|s| s.receiver.as_ref())
+                                        .is_some_and(|recv| recv.accepts(&inner_member_ty))
+                                })
+                            });
+                        if is_method {
+                            let ty_name = format_type_for_diagnostic(self, &inner_member_ty);
+                            let recv_hint = match &object_syntax.kind {
+                                ExprKind::Ident(ident) => ident.as_str(),
+                                _ => "value",
+                            };
+                            let dot = if safe { "?." } else { "." };
+                            self.error(
+                                format!(
+                                    "`{name}` is a method of `{ty_name}`; call it as `{recv_hint}{dot}{name}()` (or wrap it in a closure)"
+                                ),
+                                expression.span,
+                            );
+                            return self.alloc_expression(
+                                HirExprKind::Literal(HirLiteral::Unit),
+                                ScriptType::Never,
+                                expression.span,
+                            );
+                        }
+                    }
+                }
                 if !self.direct_callee
                     && inner_member_ty == ScriptType::Any
                     && !self.methods.contains_key(&(object.ty, member))
@@ -3527,8 +3696,19 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         format!("unknown partial record field `{name}`"),
                         expression.span,
                     );
+                    return self.alloc_expression(
+                        HirExprKind::Literal(HirLiteral::Unit),
+                        ScriptType::Never,
+                        expression.span,
+                    );
                 }
-                let owner_struct = match self.expression_type(object) {
+                let resolved_object_ty = match &inner_member_ty {
+                    ScriptType::Named(sym) => self
+                        .resolve_recursive_struct_named(*sym, None, expression.span)
+                        .unwrap_or_else(|| self.expression_type(object).clone()),
+                    _ => self.expression_type(object).clone(),
+                };
+                let owner_struct = match &resolved_object_ty {
                     ScriptType::Struct {
                         name, arguments, ..
                     } => Some((*name, arguments.clone())),
@@ -3540,7 +3720,44 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     },
                     _ => None,
                 };
-                let mut ty = member_type(self.expression_type(object), name);
+                let mut ty = match member_type(&resolved_object_ty, name) {
+                    Some(ty) => ty,
+                    None if self.direct_callee => ScriptType::Any,
+                    None => {
+                        // A receiverless native namespace function referenced as a value
+                        // (e.g. `time.local` or `factory.stop` where `factory` is not shadowed).
+                        if !safe
+                            && let Some(selector) = flatten_selector(object_syntax)
+                            && let Some(root_name) = selector.split('.').next()
+                            && !self.symbols.get(root_name).is_some_and(|root| {
+                                self.resolve_local(root).is_some()
+                                    || self.global_names.contains_key(&root)
+                            })
+                            && let Some(manifest) = self.manifest
+                            && let Some(builtin) = manifest.resolve_selector(&selector, name)
+                            && manifest
+                                .signature(builtin)
+                                .is_none_or(|sig| sig.receiver.is_none())
+                        {
+                            self.check_literal_reference(builtin, expression.span);
+                            return self.alloc_expression(
+                                HirExprKind::Builtin(builtin),
+                                self.native_callable_type(builtin),
+                                expression.span,
+                            );
+                        }
+                        let ty_name = format_type_for_diagnostic(self, &inner_member_ty);
+                        self.error(
+                            format!("type `{ty_name}` has no field or property `{name}`"),
+                            expression.span,
+                        );
+                        return self.alloc_expression(
+                            HirExprKind::Literal(HirLiteral::Unit),
+                            ScriptType::Never,
+                            expression.span,
+                        );
+                    }
+                };
                 ty = self.unfold_recursive_struct_type(
                     &ty,
                     owner_struct
@@ -10129,6 +10346,22 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         );
                         return None;
                     }
+                    if !matches!(inner, ScriptType::Never | ScriptType::Union(_)) {
+                        let resolved = match inner {
+                            ScriptType::Named(sym) => self
+                                .resolve_recursive_struct_named(*sym, None, expression.span)
+                                .unwrap_or_else(|| inner.clone()),
+                            _ => inner.clone(),
+                        };
+                        if member_type(&resolved, name).is_none() {
+                            let ty_name = format_type_for_diagnostic(self, inner);
+                            self.error(
+                                format!("type `{ty_name}` has no field or property `{name}`"),
+                                expression.span,
+                            );
+                            return None;
+                        }
+                    }
                 }
                 HirPlace::Member {
                     object,
@@ -10166,7 +10399,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             HirPlace::Member { object, member } => {
                 let object = self.place_read_type(object)?;
                 let name = self.symbols.resolve(*member)?;
-                Some(member_type(&object, name))
+                member_type(&object, name)
             }
         }
     }
@@ -10184,7 +10417,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             HirPlace::Member { object, member } => {
                 let object = self.place_read_type(object)?;
                 let name = self.symbols.resolve(*member)?;
-                Some(member_type(&object, name))
+                member_type(&object, name)
             }
         }
     }
@@ -12616,13 +12849,13 @@ enum UnionMemberWrite {
     IncompatibleTypes,
 }
 
-fn member_type(object: &ScriptType, member: &str) -> ScriptType {
+fn member_type(object: &ScriptType, member: &str) -> Option<ScriptType> {
     match object {
         ScriptType::Record(fields) | ScriptType::PartialRecord(fields) => {
-            fields.get(member).cloned().unwrap_or(ScriptType::Any)
+            fields.get(member).cloned()
         }
-        ScriptType::Struct { fields, .. } => fields.get(member).cloned().unwrap_or(ScriptType::Any),
-        ScriptType::Map(_, value) => (**value).clone(),
+        ScriptType::Struct { fields, .. } => fields.get(member).cloned(),
+        ScriptType::Map(_, value) => Some((**value).clone()),
         ScriptType::Optional(inner) => member_type(inner, member),
         ScriptType::Union(arms) => {
             let mut field_types = Vec::new();
@@ -12632,24 +12865,23 @@ fn member_type(object: &ScriptType, member: &str) -> ScriptType {
                 }
                 match arm {
                     ScriptType::Struct { fields, .. } | ScriptType::Record(fields) => {
-                        let Some(ty) = fields.get(member) else {
-                            return ScriptType::Any;
-                        };
-                        field_types.push(ty.clone());
+                        field_types.push(fields.get(member)?.clone());
                     }
                     ScriptType::Union(_) => {
-                        field_types.push(member_type(arm, member));
+                        field_types.push(member_type(arm, member)?);
                     }
-                    _ => return ScriptType::Any,
+                    _ => return None,
                 }
+            }
+            if field_types.is_empty() {
+                return None;
             }
             field_types
                 .iter()
                 .find(|candidate| field_types.iter().all(|target| target.accepts(candidate)))
                 .cloned()
-                .unwrap_or(ScriptType::Any)
         }
-        _ => ScriptType::Any,
+        _ => None,
     }
 }
 
@@ -14286,7 +14518,7 @@ fn collect_assigned_names_in_stmt(stmt: &Stmt, out: &mut BTreeSet<String>) {
     {
         out.insert(name.to_owned());
     }
-    stmt.visit_expressions(|expr| collect_assigned_names_in_expr(expr, out));
+    // `Stmt::visit_blocks` already traverses all nested blocks inside expressions.
     stmt.visit_blocks(|block, _| collect_assigned_names_in_block(block, out));
 }
 

@@ -3,9 +3,9 @@
 //! deterministic auto-hashed IDs (or inline `#id[key]` overrides).
 use super::{
     HirArena, HirArgument, HirBlock, HirExpr, HirExprKind, HirFunction, HirLiteral, HirStmt,
-    HirStmtKind, HirWhenArm, Lowerer, TranslatableText,
+    HirStmtKind, HirWhenArm, Lowerer, ResolvedFunction, TranslatableText,
 };
-use crate::{EnvReference, Expr, ExprKind, ScriptType, Span};
+use crate::{CastMode, EnvReference, Expr, ExprKind, ScriptType, Span};
 use std::collections::BTreeMap;
 
 fn format_short_hash(hash: blake3::Hash) -> String {
@@ -50,14 +50,26 @@ fn is_env_read(expression: &HirExpr<'_>) -> bool {
     }
 }
 
-fn is_text_scalar(ty: &ScriptType) -> bool {
-    let scalar = |ty: &ScriptType| {
-        matches!(ty, ScriptType::String | ScriptType::Int | ScriptType::UInt | ScriptType::Float | ScriptType::Bool)
-    };
-    match ty {
-        ScriptType::Optional(inner) => scalar(inner),
-        ty => scalar(ty),
-    }
+fn is_native_text_scalar(ty: &ScriptType) -> bool {
+    matches!(
+        ty,
+        ScriptType::String
+            | ScriptType::Int
+            | ScriptType::UInt
+            | ScriptType::Float
+            | ScriptType::Bool
+    )
+}
+
+fn is_primitive_display(ty: &ScriptType) -> bool {
+    matches!(
+        ty,
+        ScriptType::Int
+            | ScriptType::UInt
+            | ScriptType::Float
+            | ScriptType::Bool
+            | ScriptType::Duration
+    )
 }
 
 impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
@@ -105,15 +117,15 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     &fallback
                 }
             };
-            let value = self.lower_expression(read);
+            let mut value = self.lower_expression(read);
             let ty = self.expression_type(value).clone();
             if ty == ScriptType::Never {
                 continue;
             }
             if !is_env_read(value) {
                 self.error(format!("`#env.{path}` must read a variable and its stored fields; calls and computed properties are not allowed"), span);
-            } else if !is_text_scalar(&ty) {
-                self.error(format!("`#env.{path}` has type {ty:?}; text can show only String, Int, UInt, Float, Bool or an Optional of those"), span);
+            } else if !is_native_text_scalar(&ty) {
+                value = self.lower_display_value(value, value.span, Some(path));
             }
             captures.push((self.arena.alloc_str(path) as &str, value));
         }
@@ -261,14 +273,8 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 continue;
             }
             let value = self.lower_expression(expression);
-            pieces.push(self.alloc_expression(
-                HirExprKind::Intrinsic {
-                    operation: crate::intrinsics::Intrinsic::ValueToString,
-                    argument: value,
-                },
-                ScriptType::String,
-                span,
-            ));
+            let piece = self.lower_display_value(value, value.span, None);
+            pieces.push(piece);
             remaining = &rest[end + 1..];
         }
         pieces.push(self.alloc_expression(
@@ -285,6 +291,226 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 span,
             )
         }
+    }
+
+    /// Lower an interpolated value (either `{expr}` in `f"..."` or `#env.path`
+    /// in a `TextTemplate`) by requiring `Display` conformance and producing a
+    /// `String` expression.
+    fn lower_display_value(
+        &mut self,
+        value: &'hir HirExpr<'hir>,
+        span: Span,
+        env_path: Option<&str>,
+    ) -> &'hir HirExpr<'hir> {
+        let ty = self.expression_type(value).clone();
+        match self.try_lower_display(value, &ty, span) {
+            Ok(rendered) => rendered,
+            Err(missing_ty) => {
+                self.report_missing_display(&missing_ty, span, env_path);
+                self.never(span)
+            }
+        }
+    }
+
+    /// Returns `Ok(string_expr)` if `ty` conforms to `Display`, or `Err(bad_ty)`
+    /// naming the non-conforming type (either `ty` itself or the first failing
+    /// arm of a union).
+    fn try_lower_display(
+        &mut self,
+        value: &'hir HirExpr<'hir>,
+        ty: &ScriptType,
+        span: Span,
+    ) -> Result<&'hir HirExpr<'hir>, ScriptType> {
+        if matches!(ty, ScriptType::Never | ScriptType::String) {
+            return Ok(value);
+        }
+        if is_primitive_display(ty) {
+            return Ok(self.alloc_expression(
+                HirExprKind::Intrinsic {
+                    operation: crate::intrinsics::Intrinsic::ValueToString,
+                    argument: value,
+                },
+                ScriptType::String,
+                span,
+            ));
+        }
+        if let ScriptType::TypeParameter(param) = ty {
+            let to_string = self.symbol("toString");
+            let found = self
+                .witness_locals
+                .iter()
+                .find(|(witness, _)| {
+                    witness.parameter == *param
+                        && witness.protocol == "Display"
+                        && witness.method == to_string
+                })
+                .cloned();
+            if let Some((witness, local)) = found {
+                let callee = self.alloc_expression(
+                    HirExprKind::Local(local),
+                    witness.signature,
+                    span,
+                );
+                let arguments = self.arena.alloc_slice_copy(&[HirArgument {
+                    label: None,
+                    value,
+                    span: value.span,
+                }]);
+                return Ok(self.alloc_expression(
+                    HirExprKind::Call {
+                        type_bindings: &[],
+                        callee,
+                        arguments,
+                        function: ResolvedFunction::Dynamic,
+                    },
+                    ScriptType::String,
+                    span,
+                ));
+            }
+            return Err(ty.clone());
+        }
+        if let ScriptType::Union(arms) = ty {
+            let concrete_arms: Vec<ScriptType> = arms
+                .iter()
+                .filter(|arm| !matches!(arm, ScriptType::Never))
+                .cloned()
+                .collect();
+            if concrete_arms.is_empty() {
+                return Ok(value);
+            }
+            // Fast path: every arm is String or a primitive handled by ValueToString.
+            if concrete_arms
+                .iter()
+                .all(|arm| matches!(arm, ScriptType::String) || is_primitive_display(arm))
+            {
+                return Ok(self.alloc_expression(
+                    HirExprKind::Intrinsic {
+                        operation: crate::intrinsics::Intrinsic::ValueToString,
+                        argument: value,
+                    },
+                    ScriptType::String,
+                    span,
+                ));
+            }
+            // Otherwise evaluate `value` once into a hidden local and dispatch by arm.
+            let local = self.declare_hidden_local(ty.clone(), span);
+            let bind_stmt = self.arena.alloc(HirStmt {
+                kind: HirStmtKind::Let {
+                    local,
+                    value,
+                    commit: None,
+                },
+                span,
+            });
+            let mut branch: Option<&'hir HirExpr<'hir>> = None;
+            for (index, arm) in concrete_arms.iter().enumerate().rev() {
+                let local_expr = self.alloc_expression(HirExprKind::Local(local), ty.clone(), span);
+                let narrowed = self.alloc_expression(
+                    HirExprKind::Cast {
+                        value: local_expr,
+                        target: self.arena.alloc(arm.clone()),
+                        mode: CastMode::Forced,
+                    },
+                    arm.clone(),
+                    span,
+                );
+                let formatted = self.try_lower_display(narrowed, arm, span)?;
+                branch = Some(match branch {
+                    None => formatted,
+                    Some(else_expr) => {
+                        let test_subject =
+                            self.alloc_expression(HirExprKind::Local(local), ty.clone(), span);
+                        let cond = self.alloc_expression(
+                            HirExprKind::Cast {
+                                value: test_subject,
+                                target: self.arena.alloc(arm.clone()),
+                                mode: CastMode::Is,
+                            },
+                            ScriptType::Bool,
+                            span,
+                        );
+                        let then_stmt = self.arena.alloc(HirStmt {
+                            kind: HirStmtKind::Expr(formatted),
+                            span,
+                        });
+                        let else_stmt = self.arena.alloc(HirStmt {
+                            kind: HirStmtKind::Expr(else_expr),
+                            span,
+                        });
+                        let then_block = self.arena.alloc(HirBlock {
+                            statements: self.arena.alloc_slice_copy(&[then_stmt]),
+                            span,
+                        });
+                        let else_block = self.arena.alloc(HirBlock {
+                            statements: self.arena.alloc_slice_copy(&[else_stmt]),
+                            span,
+                        });
+                        let _ = index;
+                        self.alloc_expression(
+                            HirExprKind::If {
+                                condition: cond,
+                                then_block,
+                                else_block,
+                            },
+                            ScriptType::String,
+                            span,
+                        )
+                    }
+                });
+            }
+            let result_expr = branch.unwrap();
+            let result_stmt = self.arena.alloc(HirStmt {
+                kind: HirStmtKind::Expr(result_expr),
+                span,
+            });
+            let block = self.arena.alloc(HirBlock {
+                statements: self.arena.alloc_slice_copy(&[bind_stmt, result_stmt]),
+                span,
+            });
+            return Ok(self.alloc_inline_block(block, ScriptType::String, span));
+        }
+        // Nominal `extend T: Display` lookup (local or imported).
+        let owner = self.types.intern(ty.clone());
+        if let Some(function) = self.find_local_protocol_method(owner, "Display", "toString", None)
+        {
+            return Ok(self.accessor_call(function, &[value], span));
+        }
+        if let Some(symbol) =
+            self.find_external_protocol_method(owner, "Display", "toString", None)
+        {
+            return Ok(self.external_accessor_call(symbol, &[value], span));
+        }
+        Err(ty.clone())
+    }
+
+    fn report_missing_display(&mut self, ty: &ScriptType, span: Span, env_path: Option<&str>) {
+        let ty_name = super::format_type_for_diagnostic(self, ty);
+        let subject = match env_path {
+            Some(path) => format!("`#env.{path}` of type `{ty_name}`"),
+            None => format!("value of type `{ty_name}`"),
+        };
+        let hint = match ty {
+            ScriptType::Optional(_) => {
+                "unwrap the optional first or provide a fallback with `?:` (e.g. `x ?: \"...\"`)"
+                    .to_owned()
+            }
+            ScriptType::Any => {
+                "cast `Any` explicitly with `as!` or `as?` before interpolating".to_owned()
+            }
+            ScriptType::Callable { .. } | ScriptType::Function => {
+                "call the function first (e.g. `f()`) instead of interpolating the function value"
+                    .to_owned()
+            }
+            ScriptType::TypeParameter(param) => {
+                let name = self.symbols.resolve(*param).unwrap_or("T");
+                format!("add a `Display` bound such as `<{name}: Display>`")
+            }
+            _ => format!("implement `extend {ty_name}: Display {{ fn toString(self) -> String {{ ... }} }}` or convert it explicitly"),
+        };
+        self.error(
+            format!("{subject} does not conform to `Display` and cannot be interpolated; {hint}"),
+            span,
+        );
     }
 }
 

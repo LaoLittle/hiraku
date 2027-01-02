@@ -112,6 +112,12 @@ pub enum Intrinsic {
 pub enum BinaryIntrinsic {
     /// Deep structural equality across all runtime values, chasing `ObjectHeap` handles.
     StructuralEqual,
+    /// `String.contains(needle)`: whether `left` contains `right` as a UTF-8 substring.
+    StringContains,
+    /// `String.startsWith(prefix)`: whether `left` starts with `right`.
+    StringStartsWith,
+    /// `String.endsWith(suffix)`: whether `left` ends with `right`.
+    StringEndsWith,
 }
 
 pub struct IntrinsicDefinition {
@@ -186,13 +192,36 @@ pub static DEFINITIONS: &[IntrinsicDefinition] = &[
     },
 ];
 
-pub static BINARY_DEFINITIONS: &[BinaryIntrinsicDefinition] = &[BinaryIntrinsicDefinition {
-    name: "intrinsics.testing.equals",
-    operation: BinaryIntrinsic::StructuralEqual,
-    left: ScriptType::Any,
-    right: ScriptType::Any,
-    result: ScriptType::Bool,
-}];
+pub static BINARY_DEFINITIONS: &[BinaryIntrinsicDefinition] = &[
+    BinaryIntrinsicDefinition {
+        name: "intrinsics.testing.equals",
+        operation: BinaryIntrinsic::StructuralEqual,
+        left: ScriptType::Any,
+        right: ScriptType::Any,
+        result: ScriptType::Bool,
+    },
+    BinaryIntrinsicDefinition {
+        name: "intrinsics.string.contains",
+        operation: BinaryIntrinsic::StringContains,
+        left: ScriptType::String,
+        right: ScriptType::String,
+        result: ScriptType::Bool,
+    },
+    BinaryIntrinsicDefinition {
+        name: "intrinsics.string.startsWith",
+        operation: BinaryIntrinsic::StringStartsWith,
+        left: ScriptType::String,
+        right: ScriptType::String,
+        result: ScriptType::Bool,
+    },
+    BinaryIntrinsicDefinition {
+        name: "intrinsics.string.endsWith",
+        operation: BinaryIntrinsic::StringEndsWith,
+        left: ScriptType::String,
+        right: ScriptType::String,
+        result: ScriptType::Bool,
+    },
+];
 
 pub fn resolve(name: &str) -> Option<&'static IntrinsicDefinition> {
     DEFINITIONS

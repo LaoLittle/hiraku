@@ -474,6 +474,27 @@ fn emit_function(
                         right: register(*right),
                     }
                 }
+                MirInstruction::StringContains { dst, left, right } => {
+                    Instruction::StringContains {
+                        dst: register(*dst),
+                        left: register(*left),
+                        right: register(*right),
+                    }
+                }
+                MirInstruction::StringStartsWith { dst, left, right } => {
+                    Instruction::StringStartsWith {
+                        dst: register(*dst),
+                        left: register(*left),
+                        right: register(*right),
+                    }
+                }
+                MirInstruction::StringEndsWith { dst, left, right } => {
+                    Instruction::StringEndsWith {
+                        dst: register(*dst),
+                        left: register(*left),
+                        right: register(*right),
+                    }
+                }
                 MirInstruction::FormatValue { dst, value, spec } => {
                     Instruction::FormatValue(Box::new(super::FormatValueInstruction {
                         dst: register(*dst),

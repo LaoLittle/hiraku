@@ -741,6 +741,54 @@ impl Vm {
                     let equal = self.structural_equal_values(&left, &right)?;
                     self.write(dst, Value::Bool(equal))?;
                 }
+                Instruction::StringContains { dst, left, right } => {
+                    let haystack = self.registers.string(left).map_err(|err| match err {
+                        VmError::TypeMismatch(_) => {
+                            VmError::TypeMismatch("string contains expects String")
+                        }
+                        other => other,
+                    })?;
+                    let needle = self.registers.string(right).map_err(|err| match err {
+                        VmError::TypeMismatch(_) => {
+                            VmError::TypeMismatch("string contains expects String")
+                        }
+                        other => other,
+                    })?;
+                    let matched = haystack.contains(needle);
+                    self.write(dst, Value::Bool(matched))?;
+                }
+                Instruction::StringStartsWith { dst, left, right } => {
+                    let haystack = self.registers.string(left).map_err(|err| match err {
+                        VmError::TypeMismatch(_) => {
+                            VmError::TypeMismatch("string startsWith expects String")
+                        }
+                        other => other,
+                    })?;
+                    let prefix = self.registers.string(right).map_err(|err| match err {
+                        VmError::TypeMismatch(_) => {
+                            VmError::TypeMismatch("string startsWith expects String")
+                        }
+                        other => other,
+                    })?;
+                    let matched = haystack.starts_with(prefix);
+                    self.write(dst, Value::Bool(matched))?;
+                }
+                Instruction::StringEndsWith { dst, left, right } => {
+                    let haystack = self.registers.string(left).map_err(|err| match err {
+                        VmError::TypeMismatch(_) => {
+                            VmError::TypeMismatch("string endsWith expects String")
+                        }
+                        other => other,
+                    })?;
+                    let suffix = self.registers.string(right).map_err(|err| match err {
+                        VmError::TypeMismatch(_) => {
+                            VmError::TypeMismatch("string endsWith expects String")
+                        }
+                        other => other,
+                    })?;
+                    let matched = haystack.ends_with(suffix);
+                    self.write(dst, Value::Bool(matched))?;
+                }
                 Instruction::JoinStrings { dst, values } => {
                     let mut length = 0usize;
                     for register in Self::slice_registers(values) {

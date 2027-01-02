@@ -102,7 +102,6 @@ fn namespace_dispatch_does_not_allow_builder_or_callable_escape() {
     for text in [
         "let reference = factory",
         "let reference = factory.stop",
-        "fn misuse(builder: NamespaceBuilder) { let reference = builder.time }",
         "fn misuse(factory: NamespaceBuilder) { factory.stop() }",
         "fn misuse(builder: NamespaceBuilder) { builder.time(1ms).await(); builder.time(1ms).await() }",
     ] {
@@ -110,4 +109,15 @@ fn namespace_dispatch_does_not_allow_builder_or_callable_escape() {
             .expect_err("only an actual native namespace avoids the receiver boundary");
         assert!(errors.iter().any(|error| error.error.message.contains("ephemeral builder")), "{text}: {errors:?}");
     }
+    let method_ref_errors = compile_project(
+        vec![source("fn misuse(builder: NamespaceBuilder) { let reference = builder.time }")],
+        &manifest,
+    )
+    .expect_err("taking an instance method without calling it must fail");
+    assert!(
+        method_ref_errors
+            .iter()
+            .any(|error| error.error.message.contains("is a method of `NamespaceBuilder`")),
+        "{method_ref_errors:?}"
+    );
 }

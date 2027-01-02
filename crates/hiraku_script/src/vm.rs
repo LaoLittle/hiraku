@@ -566,6 +566,27 @@ pub enum Instruction {
         dst: Register,
         value: Register,
     },
+    /// Substring containment test (`intrinsics.string.contains`). Appended last
+    /// so existing serialized variant indices are unchanged.
+    StringContains {
+        dst: Register,
+        left: Register,
+        right: Register,
+    },
+    /// String prefix test (`intrinsics.string.startsWith`). Appended last so
+    /// existing serialized variant indices are unchanged.
+    StringStartsWith {
+        dst: Register,
+        left: Register,
+        right: Register,
+    },
+    /// String suffix test (`intrinsics.string.endsWith`). Appended last so
+    /// existing serialized variant indices are unchanged.
+    StringEndsWith {
+        dst: Register,
+        left: Register,
+        right: Register,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

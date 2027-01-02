@@ -48,6 +48,133 @@ pub(crate) fn collect_protocol_associated_types(
     map
 }
 
+/// Whether a bundled `extend` member is referenced by name (plain methods,
+/// computed properties) or through its operator protocol member (`protocol#Less<T>#less`).
+fn bundled_method_referenced(
+    method: &Stmt,
+    needed: &std::collections::BTreeSet<crate::symbol::SymbolName>,
+) -> bool {
+    match method {
+        Stmt::Function { name, .. } => {
+            needed.contains(name.as_str())
+                || name
+                    .strip_prefix("protocol#")
+                    .and_then(|rest| rest.split_once('#'))
+                    .is_some_and(|(proto, member)| {
+                        let base_proto = proto.split_once('<').map_or(proto, |(base, _)| base);
+                        needed.contains(member)
+                            || needed.contains(format!("protocol#{base_proto}#{member}").as_str())
+                    })
+        }
+        Stmt::Property { name, .. } => needed.contains(name.as_str()),
+        _ => false,
+    }
+}
+
+/// Bundled nominal types can reach a program only through a native signature
+/// (e.g. `time.local() -> DateTime`) without their name appearing in source.
+/// Admit such a type when the program references a native member that
+/// mentions it.
+fn admit_native_bundled_types(
+    manifest: &crate::BuiltinManifest,
+    bundled_nominals: &std::collections::BTreeSet<&str>,
+    needed: &mut std::collections::BTreeSet<crate::symbol::SymbolName>,
+) {
+    let symbols = manifest.symbols();
+    if !bundled_nominals
+        .iter()
+        .any(|name| symbols.find(name).is_some())
+    {
+        return;
+    }
+    let mut admitted = Vec::new();
+    let mut visit = |member: &str, id: crate::BuiltinId| {
+        if !needed.contains(member) {
+            return;
+        }
+        let Some(signature) = manifest.signature(id) else {
+            return;
+        };
+        let mut collect = |ty: &crate::ScriptType| {
+            collect_nominal_names(ty, symbols, bundled_nominals, &mut admitted);
+        };
+        signature.receiver.iter().for_each(&mut collect);
+        signature.parameters.iter().for_each(&mut collect);
+        signature.variadic.iter().for_each(&mut collect);
+        collect(&signature.result);
+    };
+    for (name, id) in manifest.names() {
+        let member = name.rsplit(['.', ':', '#']).next().unwrap_or(name);
+        visit(member, id);
+    }
+    for selector in manifest.selectors() {
+        if let Some(methods) = manifest.selectors_for(selector) {
+            for (member, id) in methods {
+                visit(member, id);
+            }
+        }
+    }
+    needed.extend(
+        admitted
+            .into_iter()
+            .map(|name| crate::symbol::SymbolName(std::sync::Arc::new(name))),
+    );
+}
+
+fn collect_nominal_names(
+    ty: &crate::ScriptType,
+    symbols: &crate::SymbolManifest,
+    bundled_nominals: &std::collections::BTreeSet<&str>,
+    out: &mut Vec<String>,
+) {
+    use crate::ScriptType as T;
+    match ty {
+        T::Named(name) | T::Struct { name, .. } | T::Enum { name, .. }
+            if symbols
+                .resolve(*name)
+                .is_some_and(|name| bundled_nominals.contains(name)) =>
+        {
+            if let Some(name) = symbols.resolve(*name) {
+                out.push(name.to_owned());
+            }
+        }
+        _ => {}
+    }
+    let mut recurse = |ty: &T| collect_nominal_names(ty, symbols, bundled_nominals, out);
+    match ty {
+        T::Struct {
+            arguments, fields, ..
+        } => arguments.iter().chain(fields.values()).for_each(recurse),
+        T::Enum {
+            arguments,
+            variants,
+            ..
+        } => arguments
+            .iter()
+            .chain(variants.values().flatten())
+            .for_each(recurse),
+        T::Callable {
+            contexts,
+            receiver,
+            parameters,
+            result,
+        } => contexts
+            .iter()
+            .chain(receiver.as_deref())
+            .chain(parameters)
+            .chain(std::iter::once(result.as_ref()))
+            .for_each(recurse),
+        T::TupleOf(types) | T::Union(types) => types.iter().for_each(recurse),
+        T::Optional(inner) | T::List(inner) => recurse(inner),
+        T::Record(fields) | T::PartialRecord(fields) => fields.values().for_each(recurse),
+        T::Map(key, value) => {
+            recurse(key);
+            recurse(value);
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn prepare(source: &Program) -> Result<Program, Vec<LoweringError>> {
     prepare_with_context(source, None, None)
@@ -110,7 +237,29 @@ pub(crate) fn prepare_with_context(
     needed.insert(crate::symbol::SymbolName(std::sync::Arc::new(
         "Optional".to_owned(),
     )));
+    // Format strings (`f"...{x}..."`) and `#env` text templates require
+    // `Display.toString` without naming `toString` in source.
+    if super::program_has_interpolated_string(source) {
+        needed.insert(crate::symbol::SymbolName(std::sync::Arc::new(
+            "protocol#Display#toString".to_owned(),
+        )));
+    }
+    // Nominal types owned by the bundle (e.g. `DateTime`). Their `extend`
+    // blocks are imported per method, and only once the type itself is
+    // needed, so an unrelated `toString()` or `<` never drags in every
+    // method (and its locals) of an unused standard type.
+    let bundled_nominals = bundled
+        .iter()
+        .filter_map(|statement| match statement {
+            Stmt::Struct { name, .. } | Stmt::Enum { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    if let Some(manifest) = manifest {
+        admit_native_bundled_types(manifest, &bundled_nominals, &mut needed);
+    }
     let mut selected = std::collections::BTreeSet::new();
+    let mut selected_methods = std::collections::BTreeSet::<(usize, usize)>::new();
     let declared = source
         .statements
         .iter()
@@ -125,6 +274,37 @@ pub(crate) fn prepare_with_context(
     loop {
         let mut changed = false;
         for (index, declaration) in bundled.iter().enumerate() {
+            if let Stmt::Extend {
+                target, methods, ..
+            } = declaration
+                && let TypeExprKind::Named(owner) = &target.kind
+                && bundled_nominals.contains(owner.as_str())
+            {
+                if !needed.contains(owner.as_str()) || declared.contains(owner.as_str()) {
+                    continue;
+                }
+                for (position, method) in methods.iter().enumerate() {
+                    if selected_methods.contains(&(index, position))
+                        || !bundled_method_referenced(method, &needed)
+                    {
+                        continue;
+                    }
+                    selected_methods.insert((index, position));
+                    let unit = Program {
+                        module: None,
+                        statements: vec![method.clone()],
+                        warnings: Vec::new(),
+                    };
+                    needed.extend(
+                        crate::normalize_program_symbols(&unit, None)
+                            .symbols()
+                            .iter()
+                            .map(|name| crate::symbol::SymbolName(name.clone())),
+                    );
+                    changed = true;
+                }
+                continue;
+            }
             let referenced = match declaration {
                 Stmt::Enum { name, .. }
                 | Stmt::TypeAlias { name, .. }
@@ -134,21 +314,9 @@ pub(crate) fn prepare_with_context(
                 Stmt::Function { name, .. } => {
                     needed.contains(name.as_str()) && !declared.contains(name.as_str())
                 }
-                Stmt::Extend { methods, .. } => methods.iter().any(|method| {
-                    let Stmt::Function { name, .. } = method else {
-                        return false;
-                    };
-                    needed.contains(name.as_str())
-                        || name
-                            .strip_prefix("protocol#")
-                            .and_then(|rest| rest.split_once('#'))
-                            .is_some_and(|(proto, member)| {
-                                let base_proto =
-                                    proto.split_once('<').map_or(proto, |(base, _)| base);
-                                needed.contains(member)
-                                    || needed.contains(format!("protocol#{base_proto}#{member}").as_str())
-                            })
-                }),
+                Stmt::Extend { methods, .. } => methods
+                    .iter()
+                    .any(|method| bundled_method_referenced(method, &needed)),
                 _ => false,
             };
             if referenced && selected.insert(index) {
@@ -170,6 +338,33 @@ pub(crate) fn prepare_with_context(
             break;
         }
     }
+    let partial_extends = bundled
+        .iter()
+        .enumerate()
+        .filter_map(|(index, statement)| {
+            let Stmt::Extend {
+                target,
+                protocol,
+                methods,
+                span,
+            } = statement
+            else {
+                return None;
+            };
+            let methods = methods
+                .iter()
+                .enumerate()
+                .filter(|(position, _)| selected_methods.contains(&(index, *position)))
+                .map(|(_, method)| method.clone())
+                .collect::<Vec<_>>();
+            (!methods.is_empty()).then(|| Stmt::Extend {
+                target: target.clone(),
+                protocol: protocol.clone(),
+                methods,
+                span: *span,
+            })
+        })
+        .collect::<Vec<_>>();
     let mut statements = Vec::new();
     let mut errors = Vec::new();
     for (statement, trusted) in source
@@ -184,6 +379,7 @@ pub(crate) fn prepare_with_context(
                     selected.contains(&index).then_some((statement, true))
                 }),
         )
+        .chain(partial_extends.iter().map(|statement| (statement, true)))
     {
         let Stmt::Extend {
             target,

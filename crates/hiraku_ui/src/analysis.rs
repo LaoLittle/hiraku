@@ -588,7 +588,10 @@ fn visit_read_registers(instruction: &Instruction, mut f: impl FnMut(Register)) 
             }
         }
         Instruction::Binary { left, right, .. }
-        | Instruction::StructuralEqual { left, right, .. } => {
+        | Instruction::StructuralEqual { left, right, .. }
+        | Instruction::StringContains { left, right, .. }
+        | Instruction::StringStartsWith { left, right, .. }
+        | Instruction::StringEndsWith { left, right, .. } => {
             f(*left);
             f(*right);
         }
@@ -636,7 +639,10 @@ fn write_register(instruction: &Instruction) -> Option<Register> {
         | Instruction::AssertNonNull { dst, .. }
         | Instruction::TupleIndex { dst, .. }
         | Instruction::StructuralEqual { dst, .. }
-        | Instruction::FormatDebug { dst, .. } => Some(*dst),
+        | Instruction::FormatDebug { dst, .. }
+        | Instruction::StringContains { dst, .. }
+        | Instruction::StringStartsWith { dst, .. }
+        | Instruction::StringEndsWith { dst, .. } => Some(*dst),
         Instruction::MakeTextTemplate(ins) => Some(ins.dst),
         Instruction::Cast(ins) => Some(ins.dst),
         Instruction::AutoOp(ins) => Some(ins.dst),

@@ -308,10 +308,11 @@ fn any_top_type_rejects_implicit_dynamic_ops_and_accepts_explicit_narrowing() {
         ("fn f(v: Any) { let _ = v * 2 }", "arithmetic operator"),
         ("fn f(v: Any) -> Float { v + 1 }", "expected Float, got Any"),
         ("fn f(v: Any) { var x: Any = v\nx += 1 }", "arithmetic operator"),
-        // Format specifiers on Any.
+        // Format specifiers and plain interpolation on Any.
         ("fn f(v: Any) -> String { f\"{v:04x}\" }", "format specifier `04x` expects Int or UInt, got Any"),
         ("fn f(v: Any) -> String { f\"{v:.2f}\" }", "format specifier `.2f` expects Int, UInt or Float, got Any"),
         ("fn f(v: Any) -> String { f\"{v:>4}\" }", "format specifier `>4` expects Int, UInt, Float or String, got Any"),
+        ("fn f(v: Any) -> String { f\"{v}\" }", "does not conform to `Display`"),
         // Member access and member assignment on Any.
         ("fn f(v: Any) -> Any { v.foo }", "cannot access member `foo` on value of type Any"),
         ("fn f(v: Any?) -> Any? { v?.foo }", "cannot access member `foo` on value of type Any"),
@@ -324,7 +325,7 @@ fn any_top_type_rejects_implicit_dynamic_ops_and_accepts_explicit_narrowing() {
         );
     }
 
-    // Explicit narrowing with `as!`, `as?`, and `is` plus safe Any operations (`f"{v}"`, `==`) all work cleanly.
+    // Explicit narrowing with `as!`, `as?`, and `is` plus safe Any operations (`==`, narrowed `f"{v as! Int}"`) all work cleanly.
     let out = run(r#"
 fn unpackAnyPair(v: Any) -> (Any, Any) {
     let (a, b) = v as! (Any, Any)
@@ -355,7 +356,7 @@ fn checkUnit(v: Any) -> Bool {
 }
 fn plainFormatAndEq(v: Any) -> String {
     let same = v == 42
-    f"{v}:{same}"
+    f"{v as! Int}:{same}"
 }
 let swapped = unpackAnyPair((1, "x"))
 observe(swapped.0)

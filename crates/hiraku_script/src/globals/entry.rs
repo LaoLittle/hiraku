@@ -2699,6 +2699,24 @@ fn hash_instructions(h: &mut blake3::Hasher, instructions: &[Instruction], code:
                 hash_u64(h, dst.0 as u64);
                 hash_u64(h, value.0 as u64);
             }
+            I::StringContains { dst, left, right } => {
+                hash_tag(h, 39);
+                hash_u64(h, dst.0 as u64);
+                hash_u64(h, left.0 as u64);
+                hash_u64(h, right.0 as u64);
+            }
+            I::StringStartsWith { dst, left, right } => {
+                hash_tag(h, 40);
+                hash_u64(h, dst.0 as u64);
+                hash_u64(h, left.0 as u64);
+                hash_u64(h, right.0 as u64);
+            }
+            I::StringEndsWith { dst, left, right } => {
+                hash_tag(h, 41);
+                hash_u64(h, dst.0 as u64);
+                hash_u64(h, left.0 as u64);
+                hash_u64(h, right.0 as u64);
+            }
         }
     }
 }

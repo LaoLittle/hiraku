@@ -145,8 +145,8 @@ fn env_paths_must_name_visible_scalar_fields() {
     for (body, expected) in [
         ("narrate(\"#env.missing\")", "unknown identifier `missing`"),
         ("narrate(\"#env.player.age\")", "age"),
-        ("narrate(\"#env.player\")", "text can show only"),
-        ("narrate(\"#env.player.tags\")", "text can show only"),
+        ("narrate(\"#env.player\")", "does not conform to `Display`"),
+        ("narrate(\"#env.player.tags\")", "does not conform to `Display`"),
         ("narrate(\"#env.player.name.len()\")", "invalid rich text"),
     ] {
         let errors = errors(vec![source("story.hks", &format!("{prelude}{body}"))], false);

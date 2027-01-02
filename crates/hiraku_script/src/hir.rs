@@ -45,6 +45,29 @@ pub fn normalize_program_symbols(
     symbols.manifest()
 }
 
+/// Returns `true` if `program` contains any interpolated format string (`f"...{x}..."`)
+/// or `#env` text template capture that may invoke `Display.toString`.
+pub(crate) fn program_has_interpolated_string(program: &crate::Program) -> bool {
+    let mut work: Vec<SymbolWork<'_>> = program.statements.iter().rev().map(SymbolWork::Statement).collect();
+    while let Some(item) = work.pop() {
+        match item {
+            SymbolWork::Statement(value) => enqueue_statement(value, &mut work),
+            SymbolWork::Expression(value) => {
+                if let ExprKind::String { interpolations, env, .. } = &value.kind
+                    && (!interpolations.is_empty() || !env.is_empty())
+                {
+                    return true;
+                }
+                intern_expression(value, &mut work);
+            }
+            SymbolWork::Type(value) => intern_type(value, &mut work),
+            SymbolWork::Block(value) => intern_block(value, &mut work),
+            SymbolWork::Name(_) => {}
+        }
+    }
+    false
+}
+
 fn intern_statement(statement: &Stmt, symbols: &mut SymbolInterner) {
     intern_work(vec![SymbolWork::Statement(statement)], symbols);
 }

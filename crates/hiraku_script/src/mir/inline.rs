@@ -52,7 +52,10 @@ fn eligible(function: &MirFunction) -> bool {
             | MirInstruction::Binary { .. }
             | MirInstruction::ToString { .. }
             | MirInstruction::FormatValue { .. }
-            | MirInstruction::JoinStrings { .. } => true,
+            | MirInstruction::JoinStrings { .. }
+            | MirInstruction::StringContains { .. }
+            | MirInstruction::StringStartsWith { .. }
+            | MirInstruction::StringEndsWith { .. } => true,
             _ => false,
         })
 }
@@ -143,6 +146,27 @@ fn rewrite(caller: &mut MirFunction, candidates: &BTreeMap<crate::HirFunctionId,
                         left: reg(*left),
                         right: reg(*right),
                     },
+                    MirInstruction::StringContains { dst, left, right } => {
+                        MirInstruction::StringContains {
+                            dst: reg(*dst),
+                            left: reg(*left),
+                            right: reg(*right),
+                        }
+                    }
+                    MirInstruction::StringStartsWith { dst, left, right } => {
+                        MirInstruction::StringStartsWith {
+                            dst: reg(*dst),
+                            left: reg(*left),
+                            right: reg(*right),
+                        }
+                    }
+                    MirInstruction::StringEndsWith { dst, left, right } => {
+                        MirInstruction::StringEndsWith {
+                            dst: reg(*dst),
+                            left: reg(*left),
+                            right: reg(*right),
+                        }
+                    }
                     _ => unreachable!("inline eligibility excludes effectful instructions"),
                 };
                 output.push(operation);

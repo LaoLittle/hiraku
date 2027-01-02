@@ -119,6 +119,21 @@ pub enum MirInstruction {
         left: VirtualRegister,
         right: VirtualRegister,
     },
+    StringContains {
+        dst: VirtualRegister,
+        left: VirtualRegister,
+        right: VirtualRegister,
+    },
+    StringStartsWith {
+        dst: VirtualRegister,
+        left: VirtualRegister,
+        right: VirtualRegister,
+    },
+    StringEndsWith {
+        dst: VirtualRegister,
+        left: VirtualRegister,
+        right: VirtualRegister,
+    },
     /// `f"{value:spec}"` interpolation with a format specifier.
     FormatValue {
         dst: VirtualRegister,
@@ -220,6 +235,9 @@ impl MirInstruction {
             | Self::ToString { dst, .. }
             | Self::FormatDebug { dst, .. }
             | Self::StructuralEqual { dst, .. }
+            | Self::StringContains { dst, .. }
+            | Self::StringStartsWith { dst, .. }
+            | Self::StringEndsWith { dst, .. }
             | Self::FormatValue { dst, .. }
             | Self::MakeOptional { dst, .. }
             | Self::Binary { dst, .. }
@@ -267,7 +285,10 @@ impl MirInstruction {
             | Self::AssertNonNull { value, .. } => vec![*value],
             Self::AutoOp { value, .. } => value.into_iter().copied().collect(),
             Self::Binary { left, right, .. }
-            | Self::StructuralEqual { left, right, .. } => vec![*left, *right],
+            | Self::StructuralEqual { left, right, .. }
+            | Self::StringContains { left, right, .. }
+            | Self::StringStartsWith { left, right, .. }
+            | Self::StringEndsWith { left, right, .. } => vec![*left, *right],
             Self::MakeVariant { values, .. }
             | Self::MakeTuple { values, .. }
             | Self::MakeList { values, .. }
@@ -937,6 +958,21 @@ impl<'types> MirBuilder<'types> {
                     crate::intrinsics::BinaryIntrinsic::StructuralEqual => {
                         let dst = self.register();
                         self.push(MirInstruction::StructuralEqual { dst, left, right });
+                        Some(dst)
+                    }
+                    crate::intrinsics::BinaryIntrinsic::StringContains => {
+                        let dst = self.register();
+                        self.push(MirInstruction::StringContains { dst, left, right });
+                        Some(dst)
+                    }
+                    crate::intrinsics::BinaryIntrinsic::StringStartsWith => {
+                        let dst = self.register();
+                        self.push(MirInstruction::StringStartsWith { dst, left, right });
+                        Some(dst)
+                    }
+                    crate::intrinsics::BinaryIntrinsic::StringEndsWith => {
+                        let dst = self.register();
+                        self.push(MirInstruction::StringEndsWith { dst, left, right });
                         Some(dst)
                     }
                 }

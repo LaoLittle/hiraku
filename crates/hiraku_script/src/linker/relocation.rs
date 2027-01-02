@@ -473,6 +473,9 @@ fn relocate_bytecode_symbols(
             | Instruction::ToString { .. }
             | Instruction::FormatDebug { .. }
             | Instruction::StructuralEqual { .. }
+            | Instruction::StringContains { .. }
+            | Instruction::StringStartsWith { .. }
+            | Instruction::StringEndsWith { .. }
             | Instruction::FormatValue(_)
             | Instruction::JoinStrings { .. }
             | Instruction::MakeTextTemplate(_)
